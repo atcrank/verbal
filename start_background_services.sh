@@ -21,10 +21,15 @@ echo "1/3: Starting Docker containers..."
 for svc_pair in "db:verbal_db" "sandbox:verbal_sandbox"; do
     svc_name="${svc_pair%%:*}"
     ctr_name="${svc_pair##*:}"
-    if [ "$(docker inspect -f '{{.State.Running}}' "$ctr_name" 2>/dev/null)" = "true" ]; then
+    if docker inspect "$ctr_name" >/dev/null 2>&1; then
         ctr_proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$ctr_name" 2>/dev/null)"
         if [ -n "$ctr_proj" ] && [ "$ctr_proj" != "reason" ]; then
-            echo "ℹ️ Container '$ctr_name' is already running (created under compose project '$ctr_proj')."
+            if [ "$(docker inspect -f '{{.State.Running}}' "$ctr_name" 2>/dev/null)" = "true" ]; then
+                echo "ℹ️ Container '$ctr_name' is already running (created under compose project '$ctr_proj')."
+            else
+                echo "🔄 Starting stopped container '$ctr_name' (compose project '$ctr_proj')..."
+                docker start "$ctr_name" >/dev/null
+            fi
             continue
         fi
     fi
@@ -34,14 +39,14 @@ done
 # Start optional Grobid container if enabled, surfacing real errors instead of masking stderr
 if [ "${ENABLE_GROBID:-true}" = "true" ]; then
     echo "Checking Grobid academic PDF container..."
-    if [ "$(docker inspect -f '{{.State.Running}}' verbal_grobid 2>/dev/null)" = "true" ]; then
-        grobid_proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' verbal_grobid 2>/dev/null)"
-        if [ -n "$grobid_proj" ] && [ "$grobid_proj" != "reason" ]; then
+    grobid_proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' verbal_grobid 2>/dev/null)"
+    if [ -n "$grobid_proj" ] && [ "$grobid_proj" != "reason" ]; then
+        if [ "$(docker inspect -f '{{.State.Running}}' verbal_grobid 2>/dev/null)" = "true" ]; then
             echo "✅ Grobid service 'verbal_grobid' is already running on port 8070 (legacy compose project '$grobid_proj')."
-        elif GROBID_ERR=$(docker compose --profile academic up -d --no-build --pull never grobid 2>&1); then
-            echo "✅ Grobid service started on port 8070."
+        elif docker start verbal_grobid >/dev/null 2>&1; then
+            echo "✅ Grobid service 'verbal_grobid' started on port 8070 (legacy compose project '$grobid_proj')."
         else
-            echo "⚠️ Grobid compose update warning (container is still running): $GROBID_ERR"
+            echo "⚠️ Failed to start existing 'verbal_grobid' container; continuing with basic services."
         fi
     elif GROBID_ERR=$(docker compose --profile academic up -d --no-build --pull never grobid 2>&1); then
         echo "✅ Grobid service started on port 8070."

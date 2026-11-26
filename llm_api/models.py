@@ -462,13 +462,80 @@ class LocalAIModel(models.Model):
         from .modality_detector import introspect_hf_modality
         return introspect_hf_modality(self.hf_model_id)
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        instance._loaded_quantization_mode = instance.__dict__.get("quantization_mode")
+        instance._loaded_load_in_4bit = instance.__dict__.get("load_in_4bit")
+        instance._loaded_compute_dtype = instance.__dict__.get("compute_dtype")
+        instance._loaded_hf_model_id = instance.__dict__.get("hf_model_id")
+        return instance
+
     def save(self, *args, **kwargs):
-        # Keep legacy load_in_4bit in sync with quantization_mode
-        if not self.load_in_4bit and self.quantization_mode in [self.QuantizationMode.NF4, self.QuantizationMode.FP4]:
-            self.quantization_mode = self.QuantizationMode.NONE
-        elif self.load_in_4bit and self.quantization_mode == self.QuantizationMode.NONE:
-            self.quantization_mode = self.QuantizationMode.NF4
+        four_bit_modes = (self.QuantizationMode.NF4, self.QuantizationMode.FP4)
+        has_baseline = hasattr(self, "_loaded_quantization_mode")
+        if has_baseline:
+            mode_changed = self.quantization_mode != self._loaded_quantization_mode
+            flag_changed = self.load_in_4bit != self._loaded_load_in_4bit
+            if mode_changed:
+                # Explicit quantization_mode change (e.g. Admin dropdown selection) wins
+                self.load_in_4bit = self.quantization_mode in four_bit_modes
+            elif flag_changed:
+                # Legacy load_in_4bit checkbox toggled without changing quantization_mode
+                if self.load_in_4bit and self.quantization_mode not in four_bit_modes:
+                    self.quantization_mode = self.QuantizationMode.NF4
+                elif not self.load_in_4bit and self.quantization_mode in four_bit_modes:
+                    self.quantization_mode = self.QuantizationMode.NONE
+            else:
+                self.load_in_4bit = self.quantization_mode in four_bit_modes
+        else:
+            # Newly constructed instance before first DB persistence
+            if not self.load_in_4bit and self.quantization_mode in four_bit_modes:
+                self.quantization_mode = self.QuantizationMode.NONE
+            else:
+                self.load_in_4bit = self.quantization_mode in four_bit_modes
+
+        runtime_params_changed = bool(
+            not self._state.adding
+            and has_baseline
+            and (
+                self.quantization_mode != self._loaded_quantization_mode
+                or self.compute_dtype != getattr(self, "_loaded_compute_dtype", self.compute_dtype)
+                or self.hf_model_id != getattr(self, "_loaded_hf_model_id", self.hf_model_id)
+            )
+        )
+
         super().save(*args, **kwargs)
+
+        self._loaded_quantization_mode = self.quantization_mode
+        self._loaded_load_in_4bit = self.load_in_4bit
+        self._loaded_compute_dtype = self.compute_dtype
+        self._loaded_hf_model_id = self.hf_model_id
+
+        if (
+            runtime_params_changed
+            and not kwargs.get("raw")
+            and getattr(settings, "ENABLE_HOSTING_BACKEND_SYNC", True)
+        ):
+            try:
+                is_active_pytorch = SystemConfiguration.objects.filter(
+                    pk=1,
+                    hosting_backend=SystemConfiguration.HostingBackend.PYTORCH,
+                    active_local_model_id=self.pk,
+                ).exists()
+                if is_active_pytorch:
+                    import requests
+                    inf_url = getattr(settings, "INFERENCE_URL", "http://127.0.0.1:8001/api/llm")
+                    logger.info(
+                        "Active PyTorch LocalAIModel '%s' updated (quantization=%s, dtype=%s); "
+                        "prompting inference server to reload...",
+                        self.name,
+                        self.quantization_mode,
+                        self.compute_dtype,
+                    )
+                    requests.post(f"{inf_url.rstrip('/')}/internal/reload-model/", timeout=10)
+            except Exception as exc:
+                logger.debug(f"Could not signal inference server after LocalAIModel update: {exc}")
 
     def __str__(self):
         modality_label = " [Vision]" if self.is_multimodal else ""

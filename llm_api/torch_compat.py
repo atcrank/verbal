@@ -82,6 +82,8 @@ def enforce_library_network_guardrails() -> None:
         "ANONYMIZED_TELEMETRY": "False",
         "SCARF_NO_ANALYTICS": "true",
         "LANGCHAIN_TRACING_V2": "false",
+        # Mitigates CUDA block fragmentation on 16 GB GPUs across 4B <-> 12B model reloads
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     for env_key, env_val in telemetry_defaults.items():
         os.environ.setdefault(env_key, env_val)
@@ -100,6 +102,48 @@ def enforce_library_network_guardrails() -> None:
         pass
 
 
+def patch_transformers_allocator_warmup(force_import: bool = False) -> None:
+    """
+    Makes `transformers.modeling_utils.caching_allocator_warmup` fault-tolerant against
+    single-buffer contiguous CUDA OOMs on 16 GB GPUs.
+
+    In `transformers` 5.x, `caching_allocator_warmup` clamps pre-allocation against
+    `total_device_memory - 1.2 GiB` rather than `free_device_memory` and allocates one
+    contiguous `torch.empty(...)` buffer without catching `torch.OutOfMemoryError`.
+    Catching `OutOfMemoryError` on that optional warmup step allows `from_pretrained` to
+    proceed with streaming layer-by-layer 4-bit NF4 quantization instead of aborting.
+    """
+    if not force_import and "transformers.modeling_utils" not in sys.modules:
+        return
+
+    try:
+        import torch
+        import transformers.modeling_utils as mu
+    except ImportError:
+        return
+
+    orig_warmup = getattr(mu, "caching_allocator_warmup", None)
+    if orig_warmup is None or getattr(orig_warmup, "_verbal_safe_wrapped", False):
+        return
+
+    def _safe_caching_allocator_warmup(*args, **kwargs):
+        try:
+            return _safe_caching_allocator_warmup._verbal_inner_fn(*args, **kwargs)
+        except torch.OutOfMemoryError as oom_err:
+            logger.warning(
+                "⚠️ Skipping transformers contiguous CUDA allocator warmup due to tight VRAM (%s); "
+                "proceeding with incremental layer-by-layer model loading.",
+                oom_err,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return None
+
+    _safe_caching_allocator_warmup._verbal_safe_wrapped = True
+    _safe_caching_allocator_warmup._verbal_inner_fn = orig_warmup
+    mu.caching_allocator_warmup = _safe_caching_allocator_warmup
+
+
 def apply_torch_compatibility_shims() -> None:
     """
     Applies `torchao` import quarantine, third-party telemetry/network guardrails,
@@ -109,6 +153,7 @@ def apply_torch_compatibility_shims() -> None:
     # Always quarantine torchao and third-party phone-home probes first
     quarantine_torchao()
     enforce_library_network_guardrails()
+    patch_transformers_allocator_warmup(force_import=False)
 
     try:
         import torch

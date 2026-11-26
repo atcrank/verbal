@@ -336,11 +336,29 @@ class AIService:
         logger.info(f'Loading AI model {self.model_id} into memory...')
         self.loading_model_id = self.model_id
 
+        # Proactively release any previously resident PyTorch model / Outlines wrapper and
+        # flush CUDA cache so switching models (e.g. 4B -> 12B on 16 GB VRAM) starts clean.
+        if getattr(self, "model", None) is not None or getattr(self, "outline_pipeline", None) is not None:
+            logger.info("🧹 Releasing previously loaded PyTorch model from VRAM before loading new weights...")
+            self.model = None
+            self.outline_pipeline = None
+        self._generator_cache.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+
+        from .torch_compat import patch_transformers_allocator_warmup
+        patch_transformers_allocator_warmup(force_import=True)
+
         quant_mode = "nf4"
         compute_dtype_pref = "auto"
+        load_in_4bit = True
         if config and config.active_local_model:
-            quant_mode = getattr(config.active_local_model, 'quantization_mode', 'nf4')
-            compute_dtype_pref = getattr(config.active_local_model, 'compute_dtype', 'auto')
+            quant_mode = getattr(config.active_local_model, 'quantization_mode', 'nf4') or 'nf4'
+            compute_dtype_pref = getattr(config.active_local_model, 'compute_dtype', 'auto') or 'auto'
+            load_in_4bit = bool(getattr(config.active_local_model, 'load_in_4bit', quant_mode in ('nf4', 'fp4')))
 
         # Determine compute dtype
         compute_dtype = torch.float16
@@ -354,6 +372,27 @@ class AIService:
             if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
                 compute_dtype = torch.bfloat16
                 logger.info('Hardware supports bfloat16, using it for compute.')
+
+        # If a non-PyTorch quantization_mode (e.g. 'gguf_*') was left on the model record
+        # while load_in_4bit=True, honor load_in_4bit via NF4 rather than silently loading 16-bit!
+        if quant_mode not in ("nf4", "fp4", "int8", "none", "awq", "gptq"):
+            if load_in_4bit:
+                logger.warning(
+                    "⚠️ Model '%s' has non-PyTorch quantization_mode='%s' with load_in_4bit=True; "
+                    "applying BitsAndBytes NF4 4-bit quantization.",
+                    self.model_id,
+                    quant_mode,
+                )
+                quant_mode = "nf4"
+            else:
+                logger.warning(
+                    "⚠️ Model '%s' has non-PyTorch quantization_mode='%s' with load_in_4bit=False; "
+                    "falling back to unquantized %s.",
+                    self.model_id,
+                    quant_mode,
+                    compute_dtype,
+                )
+                quant_mode = "none"
 
         # Configure Quantization
         quantization_config = None
@@ -384,16 +423,46 @@ class AIService:
                 logger.info(f"Loading model without BitsAndBytes quantization (mode: {quant_mode}, dtype: {torch_dtype}).")
                 quantization_config = None
 
+        vram_free_gib = None
+        vram_total_gib = None
+        if torch.cuda.is_available():
+            try:
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                vram_free_gib = free_b / (1024 ** 3)
+                vram_total_gib = total_b / (1024 ** 3)
+                logger.info(
+                    "📊 Pre-load GPU state for '%s': quantization=%s (4bit_active=%s), dtype=%s, "
+                    "VRAM free=%.2f/%.2f GiB",
+                    self.model_id,
+                    quant_mode,
+                    bool(quantization_config and getattr(quantization_config, "load_in_4bit", False)),
+                    torch_dtype,
+                    vram_free_gib,
+                    vram_total_gib,
+                )
+            except Exception:
+                pass
+
         device_map = {"": 0} if torch.cuda.is_available() else "cpu"
+        # Always pass `dtype` explicitly (even when `quantization_config` is active) so
+        # non-quantized parameters (embeddings, Gemma 4 per-layer embeddings, vision/audio
+        # projectors, RMSNorms) use 16-bit compute precision rather than defaulting to FP32.
         load_kwargs = {
             "device_map": device_map,
             "low_cpu_mem_usage": True,
+            "dtype": torch_dtype,
             "token": token,
         }
         if quantization_config is not None:
             load_kwargs["quantization_config"] = quantization_config
-        else:
-            load_kwargs["torch_dtype"] = torch_dtype
+
+        is_4bit_active = bool(quantization_config and getattr(quantization_config, "load_in_4bit", False))
+        vram_diag_suffix = (
+            f", vram_free_before={vram_free_gib:.2f}/{vram_total_gib:.2f} GiB"
+            if vram_free_gib is not None and vram_total_gib is not None
+            else ""
+        )
+        quant_diag = f"[quantization={quant_mode}, 4bit_active={is_4bit_active}, dtype={torch_dtype}{vram_diag_suffix}]"
 
         self.load_error = None
         cache_status = check_hf_model_cached(self.model_id)
@@ -402,13 +471,31 @@ class AIService:
             # (which causes 404 errors on adapter_config.json on mirrors).
             local_kwargs = dict(load_kwargs)
             local_kwargs["local_files_only"] = True
-            logger.info(f"Attempting to load PyTorch model '{self.model_id}' with local_files_only=True...")
+            logger.info(f"Attempting to load PyTorch model '{self.model_id}' with local_files_only=True {quant_diag}...")
             self.model = AutoModelForCausalLM.from_pretrained(
                 self.model_id,
                 **local_kwargs
             )
-            logger.info(f"✅ Loaded '{self.model_id}' from local cache.")
+            n_4bit = sum(1 for _, m in self.model.named_modules() if m.__class__.__name__ == "Linear4bit")
+            n_8bit = sum(1 for _, m in self.model.named_modules() if m.__class__.__name__ == "Linear8bitLt")
+            post_vram = ""
+            if torch.cuda.is_available():
+                try:
+                    alloc_gib = torch.cuda.memory_allocated(0) / (1024 ** 3)
+                    free_after_b, total_after_b = torch.cuda.mem_get_info(0)
+                    post_vram = (
+                        f", CUDA allocated={alloc_gib:.2f} GiB "
+                        f"(free={free_after_b / (1024 ** 3):.2f}/{total_after_b / (1024 ** 3):.2f} GiB)"
+                    )
+                except Exception:
+                    pass
+            logger.info(
+                f"✅ Loaded '{self.model_id}' from local cache "
+                f"(Linear4bit={n_4bit}, Linear8bitLt={n_8bit}{post_vram})."
+            )
         except Exception as local_err:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             allow_uncommanded_remote = bool(getattr(settings, "ALLOW_UNCOMMANDED_HF_DOWNLOADS", False))
             if cache_status.cached_on_disk or not allow_uncommanded_remote:
                 # Either model weights ARE cached locally (so local_err is a genuine OOM/ABI/dtype failure)
@@ -416,13 +503,13 @@ class AIService:
                 self.load_state = "error"
                 self.loading_model_id = None
                 if cache_status.cached_on_disk:
-                    self.load_error = f"{type(local_err).__name__}: {str(local_err)}"
+                    self.load_error = f"{type(local_err).__name__}: {str(local_err)} {quant_diag}"
                     logger.exception(f"❌ Failed to load cached PyTorch model '{self.model_id}': {self.load_error}")
                 else:
                     self.load_error = (
                         f"{type(local_err).__name__}: {str(local_err)} "
                         f"(model '{self.model_id}' is not present in local HF_HOME cache; "
-                        "download it explicitly via Model Admin before activating)"
+                        f"download it explicitly via Model Admin before activating) {quant_diag}"
                     )
                     logger.error(f"❌ Refusing uncommanded remote download for '{self.model_id}': {self.load_error}")
                 self.model = None
@@ -435,9 +522,11 @@ class AIService:
                     **load_kwargs
                 )
             except Exception as remote_err:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 self.load_state = "error"
                 self.loading_model_id = None
-                self.load_error = f"{type(remote_err).__name__}: {str(remote_err)}"
+                self.load_error = f"{type(remote_err).__name__}: {str(remote_err)} {quant_diag}"
                 logger.exception(f"❌ Failed to load PyTorch model '{self.model_id}': {self.load_error}")
                 self.model = None
                 self.outline_pipeline = None
