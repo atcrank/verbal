@@ -146,7 +146,7 @@ class LocalAIModelAdmin(admin.ModelAdmin):
             'fields': ('name', 'hf_model_id', 'description', 'context_window'),
         }),
         ('Precision & Quantization', {
-            'fields': ('quantization_mode', 'compute_dtype', 'load_in_4bit'),
+            'fields': ('quantization_mode', 'compute_dtype'),
             'description': 'Choose the tensor quantization strategy (e.g. 4-bit NF4, 8-bit, or unquantized FP16/BF16).'
         }),
         ('Container & vLLM / GGUF Overrides', {
@@ -407,6 +407,8 @@ class SystemConfigurationAdmin(admin.ModelAdmin):
     )
 
     def save_model(self, request, obj, form, change):
+        prev_backend = form.initial.get("hosting_backend") if change else None
+        prev_local_id = form.initial.get("active_local_model") if change else None
         if hasattr(obj, "_cached_availability_summary"):
             delattr(obj, "_cached_availability_summary")
         super().save_model(request, obj, form, change)
@@ -414,6 +416,27 @@ class SystemConfigurationAdmin(admin.ModelAdmin):
         from .diagnostics import check_hf_model_cached, get_backend_availability_summary
 
         summary = get_backend_availability_summary(obj)
+        # If the admin re-saved SystemConfiguration with the same PyTorch model while it was
+        # unloaded/errored (e.g. retrying after fixing cache or freeing VRAM), trigger reload.
+        if (
+            change
+            and obj.hosting_backend == SystemConfiguration.HostingBackend.PYTORCH
+            and obj.active_local_model_id
+            and prev_backend == SystemConfiguration.HostingBackend.PYTORCH
+            and prev_local_id == obj.active_local_model_id
+            and not summary.pytorch_online
+            and not summary.pytorch_loading
+            and getattr(settings, "ENABLE_HOSTING_BACKEND_SYNC", True)
+        ):
+            try:
+                import requests
+                inf_url = getattr(settings, "INFERENCE_URL", "http://127.0.0.1:8001/api/llm")
+                requests.post(f"{inf_url.rstrip('/')}/internal/reload-model/", timeout=10)
+                if hasattr(obj, "_cached_availability_summary"):
+                    delattr(obj, "_cached_availability_summary")
+                summary = get_backend_availability_summary(obj)
+            except Exception:
+                pass
         backend_label = obj.get_hosting_backend_display()
         ready, reason = summary.is_backend_available(obj.hosting_backend)
         sync_warning = getattr(obj, "_backend_sync_warning", None)

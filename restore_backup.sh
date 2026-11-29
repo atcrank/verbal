@@ -64,7 +64,7 @@ if [ -n "$DB_DUMP_FILE" ]; then
     "$PYTHON_BIN" manage.py shell -c "from django.contrib.contenttypes.models import ContentType; ContentType.objects.all().delete()"
 
     echo "🗄️ Loading database dump: $(basename "$DB_DUMP_FILE")..."
-    "$PYTHON_BIN" manage.py loaddata "$DB_DUMP_FILE"
+    "$PYTHON_BIN" manage.py loaddata --ignorenonexistent "$DB_DUMP_FILE"
 else
     echo "⚠️ No database JSON dump found in the backup."
 fi

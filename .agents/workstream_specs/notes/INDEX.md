@@ -33,6 +33,7 @@
 * [2026-11-25] [Bug/Testing/Resilience] WS43: Inference Resilience, Grobid Admin Remediation, and High-Validity Testing Regime (Status: completed) -> [../ws43_inference_resilience_grobid_and_test_validity.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws43_inference_resilience_grobid_and_test_validity.md)
 * [2026-11-25] [Bug/Environment/Resilience] WS44: torchao Runtime/Deploy Quarantine & Worker sentence-transformers Import Diagnostics (Status: completed) -> [../ws44_package_and_import_guardrails.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws44_package_and_import_guardrails.md)
 * [2026-11-25] [Bug/Deployment/Security] WS45: Inference Role Integrity, Library Network/Telemetry Lockdown, and ASGI Lifespan Support (Status: completed) -> [../ws45_inference_role_telemetry_and_asgi_lifespan.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws45_inference_role_telemetry_and_asgi_lifespan.md)
+* [2026-11-26] [Bug/Inference/VRAM] WS46: NF4 / 4-Bit Quantization Synchronization, Reload Signaling, and 16 GB VRAM Headroom Hardening (Status: completed) -> [../ws46_nf4_quantization_sync_and_16gb_vram_headroom.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws46_nf4_quantization_sync_and_16gb_vram_headroom.md)
 
 
 

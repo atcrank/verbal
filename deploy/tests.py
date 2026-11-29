@@ -2136,6 +2136,12 @@ class TestWS45SystemdRoleAndTelemetryHardening(SimpleTestCase):
             "web",
         )
 
+    def test_inference_unit_enables_pytorch_cuda_expandable_segments(self):
+        """Verifies reason-inference.service sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True for 16 GB VRAM headroom."""
+        units = generate_systemd_units()
+        self.assertIn("Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", units["reason-inference.service"])
+
+
 
 
 
