@@ -843,10 +843,9 @@ WorkingDirectory={app_dir}
 Environment=VERBAL_ENV=prod
 Environment=VERBAL_ROLE=inference
 Environment=REASON_CONSOLE_TEE_ACTIVE=1
-Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 Environment=PYTHONPATH={app_dir}
 Environment=HF_HOME={hf_cache_dir}
-ExecStart=/bin/bash -c 'exec /usr/bin/env VERBAL_ENV=prod VERBAL_ROLE=inference REASON_CONSOLE_TEE_ACTIVE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True {venv_dir}/bin/python manage.py runserver --noreload 127.0.0.1:{inference_port} 2>&1 | tee -a "{log_dir}/reason-inference.log"'
+ExecStart=/bin/bash -c 'exec /usr/bin/env VERBAL_ENV=prod VERBAL_ROLE=inference REASON_CONSOLE_TEE_ACTIVE=1 {venv_dir}/bin/python manage.py runserver --noreload 127.0.0.1:{inference_port} 2>&1 | tee -a "{log_dir}/reason-inference.log"'
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal

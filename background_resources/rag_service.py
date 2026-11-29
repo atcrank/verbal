@@ -200,12 +200,12 @@ class RAGService:
     def __init__(self, collection_name="verbal_background_resources", model_name=None):
         self.collection_name = collection_name
         self.model_name = model_name or get_embedding_model_name()
-        # Core Architectural Invariant 4: client roles ('web', 'worker', 'scheduler') must
-        # allocate strictly zero GPU VRAM so the dedicated 'inference' daemon has full
-        # uninterrupted VRAM headroom (e.g., Gemma 4 12B NF4 on 16 GB GPUs).
+        # Core Architectural Invariant 4: systemd roles ('web', 'worker', 'scheduler', 'inference')
+        # allocate zero GPU VRAM for auxiliary embeddings unless REASON_EMBEDDING_DEVICE is explicitly
+        # set, preserving 100% of GPU VRAM on 'inference' for the primary LLM (e.g. Gemma 4 12B NF4).
         active_role = getattr(settings, "VERBAL_ROLE", None) or os.environ.get("VERBAL_ROLE", "standalone")
         explicit_device = (os.environ.get("REASON_EMBEDDING_DEVICE") or "").strip() or None
-        embed_device = explicit_device or ("cpu" if active_role in ("web", "worker", "scheduler") else None)
+        embed_device = explicit_device or ("cpu" if active_role in ("web", "worker", "scheduler", "inference") else None)
         self.embeddings = load_huggingface_embeddings(self.model_name, device=embed_device)
         self.reading_ids = set()  # reading_ids
         self.store = DjangoChunkStore()

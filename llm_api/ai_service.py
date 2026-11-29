@@ -143,6 +143,90 @@ else:
     logger.info('❌ Failure. PyTorch cannot see the GPU.')
 
 
+def _get_available_system_ram_gib() -> int:
+    """Returns 80% of available host RAM in GiB (minimum 8 GiB) using /proc/meminfo."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as mem_f:
+            for line in mem_f:
+                if line.startswith("MemAvailable:"):
+                    kib = int(line.split()[1])
+                    avail_bytes = kib * 1024
+                    return max(8, int((avail_bytes * 0.80) // (1024 ** 3)))
+    except (OSError, ValueError, IndexError):
+        pass
+    return 16
+
+
+def _is_cuda_oom_error(err: BaseException) -> bool:
+    """Identifies PyTorch CUDA out-of-memory exceptions across OutOfMemoryError and RuntimeError."""
+    if isinstance(err, torch.OutOfMemoryError):
+        return True
+    if isinstance(err, RuntimeError) and "out of memory" in str(err).lower():
+        return True
+    return False
+
+
+def _clone_bnb_config_for_cpu_offload(quantization_config: BitsAndBytesConfig) -> BitsAndBytesConfig:
+    """Clones a BitsAndBytesConfig with `llm_int8_enable_fp32_cpu_offload=True` for hybrid GPU+CPU placement."""
+    if getattr(quantization_config, "load_in_4bit", False):
+        return BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type=getattr(quantization_config, "bnb_4bit_quant_type", "nf4"),
+            bnb_4bit_use_double_quant=getattr(quantization_config, "bnb_4bit_use_double_quant", True),
+            bnb_4bit_compute_dtype=getattr(quantization_config, "bnb_4bit_compute_dtype", torch.bfloat16),
+            llm_int8_enable_fp32_cpu_offload=True,
+        )
+    return BitsAndBytesConfig(
+        load_in_8bit=True,
+        llm_int8_enable_fp32_cpu_offload=True,
+    )
+
+
+def _infer_bnb_hybrid_device_map(
+    model_id: str,
+    quantization_config: BitsAndBytesConfig,
+    torch_dtype: torch.dtype,
+    local_files_only: bool = True,
+    token: str | None = None,
+) -> dict:
+    """
+    Computes an explicit 4-bit/8-bit-aware GPU+CPU `device_map` dictionary on a zero-memory
+    `meta` skeleton so `from_pretrained` keeps hot `Linear4bit` layers on `cuda:0` within
+    safe free VRAM while keeping CPU-offloaded modules (e.g. Gemma 4 `embed_tokens_per_layer`
+    or tail layers) in native 16-bit precision.
+    """
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig
+    from transformers.modeling_utils import _get_device_map
+    from transformers.quantizers import AutoHfQuantizer
+
+    free_b, total_b = torch.cuda.mem_get_info(0)
+    # Reserve 1.5 GiB headroom on GPU 0 for KV cache, activations, and temporary quantization shards
+    headroom_b = int(1.5 * (1024 ** 3))
+    gpu_budget_mib = max(1024, int((free_b - headroom_b) // (1024 ** 2)))
+    cpu_budget_gib = _get_available_system_ram_gib()
+    max_memory = {0: f"{gpu_budget_mib}MiB", "cpu": f"{cpu_budget_gib}GiB"}
+    logger.info(
+        "🧭 Computing 4-bit-aware GPU+CPU hybrid device_map for '%s' "
+        "(VRAM free=%.2f/%.2f GiB -> GPU budget=%d MiB, CPU budget=%d GiB)...",
+        model_id,
+        free_b / (1024 ** 3),
+        total_b / (1024 ** 3),
+        gpu_budget_mib,
+        cpu_budget_gib,
+    )
+
+    cfg = AutoConfig.from_pretrained(model_id, local_files_only=local_files_only, token=token)
+    hf_q = AutoHfQuantizer.from_config(quantization_config, pre_quantized=False)
+    with init_empty_weights():
+        meta_model = AutoModelForCausalLM.from_config(cfg, dtype=torch_dtype)
+        hf_q.preprocess_model(model=meta_model, dtype=torch_dtype, device_map="auto")
+    meta_model.tie_weights()
+    device_map = _get_device_map(meta_model, "auto", max_memory=max_memory, hf_quantizer=hf_q)
+    del meta_model
+    return dict(device_map)
+
+
 class AIService:
     """A singleton to hold all our AI models and data."""
     class DefaultOutlineResponse(BaseModel):
@@ -453,16 +537,64 @@ class AIService:
 
         self.load_error = None
         cache_status = check_hf_model_cached(self.model_id)
+
+        def _load_causal_lm_with_oom_fallback(attempt_kwargs: dict, *, local_only: bool):
+            try:
+                return AutoModelForCausalLM.from_pretrained(self.model_id, **attempt_kwargs)
+            except Exception as primary_err:
+                disable_fallback = os.environ.get("VERBAL_DISABLE_CPU_OFFLOAD_FALLBACK", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                if (
+                    disable_fallback
+                    or not torch.cuda.is_available()
+                    or quantization_config is None
+                    or not _is_cuda_oom_error(primary_err)
+                ):
+                    raise
+
+                logger.warning(
+                    "⚠️ Primary all-GPU load for '%s' exceeded free VRAM (%s). "
+                    "Flushing CUDA cache and retrying with 4-bit-aware GPU+CPU hybrid offload...",
+                    self.model_id,
+                    primary_err,
+                )
+                gc.collect()
+                torch.cuda.empty_cache()
+
+                hybrid_qcfg = _clone_bnb_config_for_cpu_offload(quantization_config)
+                hybrid_device_map = _infer_bnb_hybrid_device_map(
+                    model_id=self.model_id,
+                    quantization_config=hybrid_qcfg,
+                    torch_dtype=torch_dtype,
+                    local_files_only=local_only,
+                    token=token,
+                )
+                hybrid_kwargs = dict(attempt_kwargs)
+                hybrid_kwargs["device_map"] = hybrid_device_map
+                hybrid_kwargs["quantization_config"] = hybrid_qcfg
+                loaded_model = AutoModelForCausalLM.from_pretrained(self.model_id, **hybrid_kwargs)
+
+                hf_map = getattr(loaded_model, "hf_device_map", None) or hybrid_device_map
+                gpu_mods = sum(1 for dev in hf_map.values() if dev not in ("cpu", "disk", "meta"))
+                cpu_mods = sum(1 for dev in hf_map.values() if dev == "cpu")
+                logger.info(
+                    "✅ Hybrid GPU+CPU offload succeeded for '%s' (GPU modules=%d, CPU offloaded modules=%d).",
+                    self.model_id,
+                    gpu_mods,
+                    cpu_mods,
+                )
+                return loaded_model
+
         try:
             # First attempt loading with local_files_only=True to prevent uncommanded Artifactory / Hugging Face queries
             # (which causes 404 errors on adapter_config.json on mirrors).
             local_kwargs = dict(load_kwargs)
             local_kwargs["local_files_only"] = True
             logger.info(f"Attempting to load PyTorch model '{self.model_id}' with local_files_only=True {quant_diag}...")
-            self.model = AutoModelForCausalLM.from_pretrained(
-                self.model_id,
-                **local_kwargs
-            )
+            self.model = _load_causal_lm_with_oom_fallback(local_kwargs, local_only=True)
             n_4bit = sum(1 for _, m in self.model.named_modules() if m.__class__.__name__ == "Linear4bit")
             n_8bit = sum(1 for _, m in self.model.named_modules() if m.__class__.__name__ == "Linear8bitLt")
             post_vram = ""
@@ -504,10 +636,7 @@ class AIService:
                 raise
             logger.info(f"Local cache load for '{self.model_id}' failed ({local_err}); attempting remote/mirror fetch...")
             try:
-                self.model = AutoModelForCausalLM.from_pretrained(
-                    self.model_id,
-                    **load_kwargs
-                )
+                self.model = _load_causal_lm_with_oom_fallback(load_kwargs, local_only=False)
             except Exception as remote_err:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

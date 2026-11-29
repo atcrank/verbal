@@ -2606,10 +2606,11 @@ class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
         self.assertEqual(call_kwargs["quantization_config"].bnb_4bit_quant_type, "nf4")
         self.assertEqual(call_kwargs.get("dtype"), torch.bfloat16)
 
-        # Now verify OOM includes explicit quantization diagnostic context in load_error
+        # Now verify OOM includes explicit quantization diagnostic context in load_error when both primary + fallback OOM
         with patch("torch.cuda.is_available", return_value=True), \
              patch("llm_api.diagnostics.check_hf_model_cached", return_value=cached_ok), \
              patch("transformers.AutoTokenizer.from_pretrained", return_value=fake_tok), \
+             patch.dict(os.environ, {"VERBAL_DISABLE_CPU_OFFLOAD_FALLBACK": "1"}), \
              patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 14.00 GiB")):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
                 service.load_models()
@@ -2617,29 +2618,181 @@ class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
         self.assertIn("quantization=nf4", service.load_error)
         self.assertIn("4bit_active=True", service.load_error)
 
-    def test_caching_allocator_warmup_oom_is_caught_gracefully_and_expandable_segments_set(self):
+    def test_caching_allocator_warmup_oom_is_caught_gracefully_without_expandable_segments(self):
         import torch
         from unittest.mock import patch
         import transformers.modeling_utils as mu
         from llm_api.torch_compat import apply_torch_compatibility_shims
 
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         apply_torch_compatibility_shims()
-        self.assertIn("expandable_segments:True", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
+        self.assertNotIn("expandable_segments", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
         self.assertTrue(getattr(mu.caching_allocator_warmup, "_verbal_safe_wrapped", False))
 
-        # Simulate inner warmup raising OutOfMemoryError and verify wrapper swallows it safely
+        # Simulate inner warmup raising OutOfMemoryError on >=20 GiB unquantized setup and verify wrapper swallows it safely
         orig_inner = mu.caching_allocator_warmup._verbal_inner_fn
         try:
-            mu.caching_allocator_warmup._verbal_inner_fn = MagicMock_oom = lambda *a, **kw: (_ for _ in ()).throw(
+            mu.caching_allocator_warmup._verbal_inner_fn = lambda *a, **kw: (_ for _ in ()).throw(
                 torch.OutOfMemoryError("Warmup contiguous alloc failed")
             )
             with patch("torch.cuda.is_available", return_value=True), \
+                 patch("torch.cuda.mem_get_info", return_value=(32 * 1024 ** 3, 40 * 1024 ** 3)), \
                  patch("torch.cuda.empty_cache") as mock_empty:
                 # Must NOT raise!
                 mu.caching_allocator_warmup(None, {}, None)
                 mock_empty.assert_called_once()
         finally:
             mu.caching_allocator_warmup._verbal_inner_fn = orig_inner
+
+
+class WS47CudaDriverCompatAndVRAMFittingTests(TestCase):
+    """
+    WS47 tests verifying:
+    1. PYTORCH_CUDA_ALLOC_CONF / PYTORCH_ALLOC_CONF strips unsupported expandable_segments while preserving valid flags.
+    2. caching_allocator_warmup is bypassed completely when hf_quantizer is active or free VRAM < 20 GiB,
+       and catches RuntimeError ('Operation not supported by CUDA driver') if ever raised.
+    3. AIService.load_models() automatically retries on primary CUDA OOM using a 4-bit-aware GPU+CPU hybrid
+       device_map with llm_int8_enable_fp32_cpu_offload=True so ~13.4 GiB PLE models still load on 13.69 GiB free VRAM.
+    4. RAGService defaults embeddings to CPU across all production roles including 'inference'.
+    """
+
+    def test_sanitize_cuda_allocator_env_strips_expandable_segments_and_preserves_other_flags(self):
+        from unittest.mock import patch
+        from llm_api.torch_compat import sanitize_cuda_allocator_env
+
+        with patch.dict(
+            os.environ,
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:256,expandable_segments:True,garbage_collection_threshold:0.8",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:true",
+            },
+            clear=False,
+        ):
+            os.environ.pop("VERBAL_ALLOW_CUDA_EXPANDABLE_SEGMENTS", None)
+            sanitize_cuda_allocator_env()
+            self.assertEqual(
+                os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+                "max_split_size_mb:256,garbage_collection_threshold:0.8",
+            )
+            self.assertNotIn("PYTORCH_ALLOC_CONF", os.environ)
+
+    def test_caching_allocator_warmup_bypassed_for_quantized_or_sub_20gib_vram_and_catches_runtime_error(self):
+        from unittest.mock import MagicMock, patch
+        import transformers.modeling_utils as mu
+        from llm_api.torch_compat import patch_transformers_allocator_warmup
+
+        patch_transformers_allocator_warmup(force_import=True)
+        orig_inner = mu.caching_allocator_warmup._verbal_inner_fn
+        mock_inner = MagicMock()
+        try:
+            mu.caching_allocator_warmup._verbal_inner_fn = mock_inner
+
+            # Case 1: hf_quantizer is active -> must skip inner warmup completely without calling torch.empty
+            with patch("torch.cuda.is_available", return_value=True), \
+                 patch("torch.cuda.mem_get_info", return_value=(40 * 1024 ** 3, 48 * 1024 ** 3)):
+                mu.caching_allocator_warmup(MagicMock(), {"": 0}, hf_quantizer=MagicMock())
+            mock_inner.assert_not_called()
+
+            # Case 2: unquantized, but free VRAM is 13.69 GiB (< 20 GiB) -> must skip inner warmup completely
+            with patch("torch.cuda.is_available", return_value=True), \
+                 patch("torch.cuda.mem_get_info", return_value=(int(13.69 * 1024 ** 3), int(15.77 * 1024 ** 3))):
+                mu.caching_allocator_warmup(MagicMock(), {"": 0}, hf_quantizer=None)
+            mock_inner.assert_not_called()
+
+            # Case 3: >= 20 GiB unquantized where inner warmup raises CUDA driver RuntimeError -> caught safely
+            mock_inner.side_effect = RuntimeError("Operation not supported by CUDA driver")
+            with patch("torch.cuda.is_available", return_value=True), \
+                 patch("torch.cuda.mem_get_info", return_value=(32 * 1024 ** 3, 40 * 1024 ** 3)), \
+                 patch("torch.cuda.empty_cache") as mock_empty:
+                mu.caching_allocator_warmup(MagicMock(), {"": 0}, hf_quantizer=None)
+                mock_empty.assert_called_once()
+        finally:
+            mu.caching_allocator_warmup._verbal_inner_fn = orig_inner
+
+    def test_load_models_retries_with_hybrid_gpu_cpu_offload_on_primary_vram_oom(self):
+        import torch
+        from unittest.mock import MagicMock, patch
+        from llm_api.ai_service import AIService
+        from llm_api.diagnostics import HuggingFaceCacheStatus
+        from llm_api.models import LocalAIModel, SystemConfiguration
+
+        local_mod = LocalAIModel.objects.create(
+            name="Gemma 4 12B PLE",
+            hf_model_id="google/gemma-4-12B-it",
+            quantization_mode=LocalAIModel.QuantizationMode.NF4,
+            compute_dtype="bfloat16",
+        )
+        cfg = SystemConfiguration.get_solo()
+        cfg.hosting_backend = "pytorch"
+        cfg.active_local_model = local_mod
+        cfg.save()
+
+        service = AIService()
+        service.role = "inference"
+
+        fake_loaded_model = MagicMock()
+        fake_loaded_model.named_modules.return_value = [("", fake_loaded_model)]
+        fake_loaded_model.hf_device_map = {
+            "model.language_model.embed_tokens": 0,
+            "model.language_model.layers.0": 0,
+            "model.language_model.embed_tokens_per_layer": "cpu",
+        }
+        fake_tok = MagicMock()
+        fake_tok.pad_token_id = 0
+        fake_tok.eos_token_id = 1
+        fake_tok.convert_tokens_to_ids.return_value = 106
+
+        cached_ok = HuggingFaceCacheStatus(
+            model_id="google/gemma-4-12B-it",
+            cached_on_disk=True,
+            cache_path="/tmp/fake_gemma4",
+            detail="Cached",
+        )
+        inferred_hybrid_map = {
+            "model.language_model.embed_tokens": 0,
+            "model.language_model.layers.0": 0,
+            "model.language_model.embed_tokens_per_layer": "cpu",
+        }
+
+        call_log = []
+
+        def fake_from_pretrained(model_id, **kwargs):
+            call_log.append(kwargs)
+            if len(call_log) == 1:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory on primary full-GPU load")
+            return fake_loaded_model
+
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.mem_get_info", return_value=(int(13.69 * 1024 ** 3), int(15.77 * 1024 ** 3))), \
+             patch("llm_api.diagnostics.check_hf_model_cached", return_value=cached_ok), \
+             patch("transformers.AutoTokenizer.from_pretrained", return_value=fake_tok), \
+             patch("llm_api.ai_service._infer_bnb_hybrid_device_map", return_value=inferred_hybrid_map) as mock_infer_map, \
+             patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=fake_from_pretrained), \
+             patch("outlines.models.transformers.Transformers", return_value=MagicMock()):
+            service.load_models()
+
+        self.assertEqual(service.load_state, "loaded")
+        self.assertIs(service.model, fake_loaded_model)
+        self.assertEqual(len(call_log), 2)
+        # Attempt 1 tried pure GPU device_map={"": 0}
+        self.assertEqual(call_log[0]["device_map"], {"": 0})
+        # Attempt 2 used hybrid GPU+CPU device_map dict with llm_int8_enable_fp32_cpu_offload=True
+        mock_infer_map.assert_called_once()
+        self.assertEqual(call_log[1]["device_map"], inferred_hybrid_map)
+        self.assertTrue(call_log[1]["quantization_config"].llm_int8_enable_fp32_cpu_offload)
+        self.assertTrue(call_log[1]["quantization_config"].load_in_4bit)
+        self.assertEqual(call_log[1]["quantization_config"].bnb_4bit_quant_type, "nf4")
+
+    @override_settings(VERBAL_ROLE="inference")
+    def test_rag_service_pins_embeddings_to_cpu_under_inference_role(self):
+        from unittest.mock import patch
+        from background_resources.rag_service import RAGService
+
+        with patch.dict(os.environ, {"REASON_EMBEDDING_DEVICE": ""}, clear=False), \
+             patch("background_resources.rag_service.load_huggingface_embeddings") as mock_load_emb:
+            RAGService()
+            mock_load_emb.assert_called_once()
+            self.assertEqual(mock_load_emb.call_args.kwargs.get("device"), "cpu")
 
 
 

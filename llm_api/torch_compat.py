@@ -57,6 +57,38 @@ def quarantine_torchao() -> None:
         tu_pkg.is_torchao_available = lambda *args, **kwargs: False
 
 
+def sanitize_cuda_allocator_env() -> None:
+    """
+    Removes `expandable_segments:...` from `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF`
+    unless `VERBAL_ALLOW_CUDA_EXPANDABLE_SEGMENTS=1` is explicitly set.
+
+    Why this is required:
+    PyTorch's `expandable_segments:True` allocator relies on CUDA Driver Virtual Memory
+    Management APIs (`cuMemCreate` / `cuMemAddressReserve`), which raise
+    `RuntimeError: Operation not supported by CUDA driver` (`CUDA_ERROR_NOT_SUPPORTED`)
+    on WSL2 and certain Linux NVIDIA driver configurations at the very first CUDA allocation.
+    Sanitizing these variables before PyTorch initializes CUDA guarantees recovery even if
+    an older shell, `.env`, or systemd unit exported `expandable_segments:True`.
+    """
+    allow_flag = os.environ.get("VERBAL_ALLOW_CUDA_EXPANDABLE_SEGMENTS", "").strip().lower()
+    if allow_flag in ("1", "true", "yes"):
+        return
+
+    for var_name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        raw_val = os.environ.get(var_name)
+        if not raw_val or "expandable_segments" not in raw_val.lower():
+            continue
+        kept_tokens = [
+            token.strip()
+            for token in raw_val.split(",")
+            if token.strip() and not token.strip().lower().startswith("expandable_segments")
+        ]
+        if kept_tokens:
+            os.environ[var_name] = ",".join(kept_tokens)
+        else:
+            os.environ.pop(var_name, None)
+
+
 def enforce_library_network_guardrails() -> None:
     """
     Disables uncommanded third-party library telemetry, implicit token refresh calls,
@@ -82,8 +114,6 @@ def enforce_library_network_guardrails() -> None:
         "ANONYMIZED_TELEMETRY": "False",
         "SCARF_NO_ANALYTICS": "true",
         "LANGCHAIN_TRACING_V2": "false",
-        # Mitigates CUDA block fragmentation on 16 GB GPUs across 4B <-> 12B model reloads
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     }
     for env_key, env_val in telemetry_defaults.items():
         os.environ.setdefault(env_key, env_val)
@@ -102,16 +132,22 @@ def enforce_library_network_guardrails() -> None:
         pass
 
 
+# Below 20 GiB free VRAM, transformers' `total_device_memory - 1.2 GiB` clamp routinely
+# exceeds actual `free_device_memory` (e.g., 14.57 GiB requested vs 13.69 GiB free on a 16 GB card).
+_WARMUP_MIN_FREE_VRAM_BYTES = 20 * 1024 ** 3
+
+
 def patch_transformers_allocator_warmup(force_import: bool = False) -> None:
     """
-    Makes `transformers.modeling_utils.caching_allocator_warmup` fault-tolerant against
-    single-buffer contiguous CUDA OOMs on 16 GB GPUs.
+    Guards `transformers.modeling_utils.caching_allocator_warmup` against contiguous CUDA
+    pre-allocation OOMs, tail fragmentation, and CUDA driver errors on 16 GB GPUs.
 
-    In `transformers` 5.x, `caching_allocator_warmup` clamps pre-allocation against
-    `total_device_memory - 1.2 GiB` rather than `free_device_memory` and allocates one
-    contiguous `torch.empty(...)` buffer without catching `torch.OutOfMemoryError`.
-    Catching `OutOfMemoryError` on that optional warmup step allows `from_pretrained` to
-    proceed with streaming layer-by-layer 4-bit NF4 quantization instead of aborting.
+    Specifically:
+    1. Skips monolithic warmup whenever `hf_quantizer` is active (e.g. BitsAndBytes NF4/FP4/INT8),
+       preserving unreserved CUDA driver headroom for temporary BF16 -> 4-bit shard conversion.
+    2. Skips monolithic warmup whenever free GPU VRAM is `< 20 GiB`, avoiding `transformers` 5.x's
+       bug where `byte_count` is clamped to `total_device_memory - 1.2 GiB` instead of `free_device_memory`.
+    3. Catches both `torch.OutOfMemoryError` and `RuntimeError` if warmup runs on larger unquantized GPUs.
     """
     if not force_import and "transformers.modeling_utils" not in sys.modules:
         return
@@ -122,36 +158,63 @@ def patch_transformers_allocator_warmup(force_import: bool = False) -> None:
     except ImportError:
         return
 
-    orig_warmup = getattr(mu, "caching_allocator_warmup", None)
-    if orig_warmup is None or getattr(orig_warmup, "_verbal_safe_wrapped", False):
+    current_warmup = getattr(mu, "caching_allocator_warmup", None)
+    if current_warmup is None or getattr(current_warmup, "_verbal_ws47_wrapped", False):
         return
 
+    orig_warmup = getattr(current_warmup, "_verbal_inner_fn", current_warmup)
+
     def _safe_caching_allocator_warmup(*args, **kwargs):
+        hf_quantizer = kwargs.get("hf_quantizer", args[2] if len(args) > 2 else None)
+        if hf_quantizer is not None:
+            logger.debug(
+                "Skipping transformers contiguous CUDA allocator warmup for quantized load "
+                "(preserving unreserved VRAM for incremental weight quantization)."
+            )
+            return None
+
+        if torch.cuda.is_available():
+            try:
+                free_b, _total_b = torch.cuda.mem_get_info(0)
+                if free_b < _WARMUP_MIN_FREE_VRAM_BYTES:
+                    logger.debug(
+                        "Skipping transformers contiguous CUDA allocator warmup on %.2f GiB free VRAM (< 20 GiB).",
+                        free_b / (1024 ** 3),
+                    )
+                    return None
+            except (RuntimeError, NotImplementedError, AttributeError):
+                return None
+
         try:
             return _safe_caching_allocator_warmup._verbal_inner_fn(*args, **kwargs)
-        except torch.OutOfMemoryError as oom_err:
+        except (torch.OutOfMemoryError, RuntimeError) as warmup_err:
             logger.warning(
-                "⚠️ Skipping transformers contiguous CUDA allocator warmup due to tight VRAM (%s); "
+                "⚠️ Skipping transformers contiguous CUDA allocator warmup (%s); "
                 "proceeding with incremental layer-by-layer model loading.",
-                oom_err,
+                warmup_err,
             )
             if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                try:
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    pass
             return None
 
     _safe_caching_allocator_warmup._verbal_safe_wrapped = True
+    _safe_caching_allocator_warmup._verbal_ws47_wrapped = True
     _safe_caching_allocator_warmup._verbal_inner_fn = orig_warmup
     mu.caching_allocator_warmup = _safe_caching_allocator_warmup
 
 
 def apply_torch_compatibility_shims() -> None:
     """
-    Applies `torchao` import quarantine, third-party telemetry/network guardrails,
-    and runtime PyTorch symbol polyfills.
+    Applies `torchao` import quarantine, CUDA allocator env sanitization, third-party
+    telemetry/network guardrails, and runtime PyTorch symbol polyfills.
     Idempotent and safe to invoke at early Django settings startup as well as service modules.
     """
-    # Always quarantine torchao and third-party phone-home probes first
+    # Always quarantine torchao, sanitize CUDA allocator env, and lock down telemetry first
     quarantine_torchao()
+    sanitize_cuda_allocator_env()
     enforce_library_network_guardrails()
     patch_transformers_allocator_warmup(force_import=False)
 
