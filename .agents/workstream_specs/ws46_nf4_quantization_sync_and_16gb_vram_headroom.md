@@ -39,12 +39,11 @@ When switching from Gemma 4 4B (`google/gemma-4-E4B-it`) to Gemma 4 12B (`google
 
 ## Remediation Plan
 
-1. **Deterministic Change-Aware Sync on `LocalAIModel` (`llm_api/models.py`)**:
-   - Track `_loaded_quantization_mode` and `_loaded_load_in_4bit` in `LocalAIModel.from_db()` and `save()`.
-   - If `quantization_mode` changed, treat `quantization_mode` as authoritative and sync `load_in_4bit = (quantization_mode in (NF4, FP4))`.
-   - Else if `load_in_4bit` changed, sync `quantization_mode` (`True` -> `NF4` if not already 4-bit; `False` -> `NONE` if currently 4-bit).
-   - Add `pre_save` / `post_save` hooks on `LocalAIModel` so changing precision/quantization/model ID on the currently active PyTorch model triggers `/internal/reload-model/` automatically.
-   - Update `manage_hosting_backend` on `SystemConfiguration` so saving `SystemConfiguration` with `hosting_backend == 'pytorch'` also triggers `/internal/reload-model/` if `/internal/ping/` reports the model is not currently loaded.
+1. **Full Removal of Redundant `load_in_4bit` Field (`llm_api/models.py`, `llm_api/admin.py`, Migration `0024`)**:
+   - Removed the redundant `load_in_4bit` field from `LocalAIModel` (and `LocalAIModelAdmin`) so `quantization_mode` is the single, unambiguous source of truth, backed by a `RemoveField` migration and `loaddata --ignorenonexistent` in `restore_backup.sh` for old backup compatibility.
+   - Track `_loaded_quantization_mode`, `_loaded_compute_dtype`, and `_loaded_hf_model_id` in `LocalAIModel.from_db()` and `save()` so updating precision/quantization/model ID on the currently active PyTorch model triggers `/internal/reload-model/` automatically.
+   - Update `SystemConfigurationAdmin.save_model()` so re-saving `SystemConfiguration` with `hosting_backend == 'pytorch'` triggers `/internal/reload-model/` if `/internal/ping/` reports the model is not currently loaded.
+   - Pruned unused native Cython wheels (`editdistance-0.6.2-cp310/cp313-*.whl`) from `resources/wheels/` and untracked redundant generated `staticfiles/` and `.idea/` directories from Git.
 
 2. **Explicit `dtype`, `load_in_4bit` Fallback, Pre-Load VRAM Purge & Telemetry (`llm_api/ai_service.py`)**:
    - Proactively release any resident `self.model` / `self.outline_pipeline` and clear CUDA cache inside `load_models()` before `from_pretrained`.

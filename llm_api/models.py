@@ -444,7 +444,6 @@ class LocalAIModel(models.Model):
         max_length=500, blank=True,
         help_text="Path to local .gguf file or filename in /srv/reason/models/."
     )
-    load_in_4bit = models.BooleanField(default=True, help_text="Legacy flag: Use 4-bit quantization (synced with quantization_mode)")
     context_window = models.IntegerField(default=4096, help_text="Max tokens")
 
     @property
@@ -466,35 +465,12 @@ class LocalAIModel(models.Model):
     def from_db(cls, db, field_names, values):
         instance = super().from_db(db, field_names, values)
         instance._loaded_quantization_mode = instance.__dict__.get("quantization_mode")
-        instance._loaded_load_in_4bit = instance.__dict__.get("load_in_4bit")
         instance._loaded_compute_dtype = instance.__dict__.get("compute_dtype")
         instance._loaded_hf_model_id = instance.__dict__.get("hf_model_id")
         return instance
 
     def save(self, *args, **kwargs):
-        four_bit_modes = (self.QuantizationMode.NF4, self.QuantizationMode.FP4)
         has_baseline = hasattr(self, "_loaded_quantization_mode")
-        if has_baseline:
-            mode_changed = self.quantization_mode != self._loaded_quantization_mode
-            flag_changed = self.load_in_4bit != self._loaded_load_in_4bit
-            if mode_changed:
-                # Explicit quantization_mode change (e.g. Admin dropdown selection) wins
-                self.load_in_4bit = self.quantization_mode in four_bit_modes
-            elif flag_changed:
-                # Legacy load_in_4bit checkbox toggled without changing quantization_mode
-                if self.load_in_4bit and self.quantization_mode not in four_bit_modes:
-                    self.quantization_mode = self.QuantizationMode.NF4
-                elif not self.load_in_4bit and self.quantization_mode in four_bit_modes:
-                    self.quantization_mode = self.QuantizationMode.NONE
-            else:
-                self.load_in_4bit = self.quantization_mode in four_bit_modes
-        else:
-            # Newly constructed instance before first DB persistence
-            if not self.load_in_4bit and self.quantization_mode in four_bit_modes:
-                self.quantization_mode = self.QuantizationMode.NONE
-            else:
-                self.load_in_4bit = self.quantization_mode in four_bit_modes
-
         runtime_params_changed = bool(
             not self._state.adding
             and has_baseline
@@ -508,7 +484,6 @@ class LocalAIModel(models.Model):
         super().save(*args, **kwargs)
 
         self._loaded_quantization_mode = self.quantization_mode
-        self._loaded_load_in_4bit = self.load_in_4bit
         self._loaded_compute_dtype = self.compute_dtype
         self._loaded_hf_model_id = self.hf_model_id
 

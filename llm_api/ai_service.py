@@ -354,11 +354,9 @@ class AIService:
 
         quant_mode = "nf4"
         compute_dtype_pref = "auto"
-        load_in_4bit = True
         if config and config.active_local_model:
             quant_mode = getattr(config.active_local_model, 'quantization_mode', 'nf4') or 'nf4'
             compute_dtype_pref = getattr(config.active_local_model, 'compute_dtype', 'auto') or 'auto'
-            load_in_4bit = bool(getattr(config.active_local_model, 'load_in_4bit', quant_mode in ('nf4', 'fp4')))
 
         # Determine compute dtype
         compute_dtype = torch.float16
@@ -373,26 +371,15 @@ class AIService:
                 compute_dtype = torch.bfloat16
                 logger.info('Hardware supports bfloat16, using it for compute.')
 
-        # If a non-PyTorch quantization_mode (e.g. 'gguf_*') was left on the model record
-        # while load_in_4bit=True, honor load_in_4bit via NF4 rather than silently loading 16-bit!
         if quant_mode not in ("nf4", "fp4", "int8", "none", "awq", "gptq"):
-            if load_in_4bit:
-                logger.warning(
-                    "⚠️ Model '%s' has non-PyTorch quantization_mode='%s' with load_in_4bit=True; "
-                    "applying BitsAndBytes NF4 4-bit quantization.",
-                    self.model_id,
-                    quant_mode,
-                )
-                quant_mode = "nf4"
-            else:
-                logger.warning(
-                    "⚠️ Model '%s' has non-PyTorch quantization_mode='%s' with load_in_4bit=False; "
-                    "falling back to unquantized %s.",
-                    self.model_id,
-                    quant_mode,
-                    compute_dtype,
-                )
-                quant_mode = "none"
+            logger.warning(
+                "⚠️ Model '%s' has non-PyTorch quantization_mode='%s'; "
+                "falling back to unquantized %s for PyTorch backend.",
+                self.model_id,
+                quant_mode,
+                compute_dtype,
+            )
+            quant_mode = "none"
 
         # Configure Quantization
         quantization_config = None

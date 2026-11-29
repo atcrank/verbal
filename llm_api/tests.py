@@ -433,34 +433,29 @@ class HardwareAdvisorTests(TestCase):
 
 
 class ModelQuantizationTests(TestCase):
-    """Tests for expanded quantization modes, validation, and synchronization."""
+    """Tests for expanded quantization modes, validation, and admin schema cleanliness."""
 
-    def test_quantization_mode_sync_with_legacy_flag(self):
+    def test_legacy_load_in_4bit_field_is_removed_from_model_and_admin(self):
+        from llm_api.admin import LocalAIModelAdmin
         from llm_api.models import LocalAIModel
-        
-        m1 = LocalAIModel.objects.create(
-            name="Test Model NF4",
-            hf_model_id="test/model-nf4",
-            quantization_mode=LocalAIModel.QuantizationMode.NF4,
-            load_in_4bit=True
-        )
-        self.assertEqual(m1.quantization_mode, LocalAIModel.QuantizationMode.NF4)
-        self.assertTrue(m1.load_in_4bit)
 
-        # Disabling load_in_4bit switches mode to NONE
-        m1.load_in_4bit = False
-        m1.save()
-        self.assertEqual(m1.quantization_mode, LocalAIModel.QuantizationMode.NONE)
+        model_field_names = {f.name for f in LocalAIModel._meta.get_fields()}
+        self.assertNotIn("load_in_4bit", model_field_names)
 
-        # Enabling load_in_4bit from NONE switches mode to NF4
-        m1.load_in_4bit = True
-        m1.save()
-        self.assertEqual(m1.quantization_mode, LocalAIModel.QuantizationMode.NF4)
+        admin_fields = [
+            f
+            for _, opts in LocalAIModelAdmin.fieldsets
+            for f in opts.get("fields", ())
+        ]
+        self.assertNotIn("load_in_4bit", admin_fields)
+        self.assertIn("quantization_mode", admin_fields)
+        self.assertIn("compute_dtype", admin_fields)
 
     def test_various_quantization_modes(self):
         from llm_api.models import LocalAIModel
         
         for mode in [
+            LocalAIModel.QuantizationMode.NF4,
             LocalAIModel.QuantizationMode.INT8,
             LocalAIModel.QuantizationMode.FP4,
             LocalAIModel.QuantizationMode.AWQ,
@@ -474,7 +469,6 @@ class ModelQuantizationTests(TestCase):
                 compute_dtype="float16",
                 vllm_gpu_memory_utilization=0.72,
                 vllm_max_model_len=2048,
-                load_in_4bit=(mode in [LocalAIModel.QuantizationMode.NF4, LocalAIModel.QuantizationMode.FP4])
             )
             self.assertEqual(m.quantization_mode, mode)
             self.assertEqual(m.vllm_gpu_memory_utilization, 0.72)
@@ -2514,46 +2508,25 @@ class WS45TelemetryRoleAndLifespanTests(TestCase):
 
 class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
     """
-    WS46 tests ensuring NF4 / 4-bit quantization is never silently reverted to unquantized
-    NONE on Admin edits, active model edits trigger inference reload, explicit dtype is
-    passed alongside BitsAndBytesConfig, and warmup OOMs degrade gracefully.
+    WS46 tests ensuring quantization_mode is the single source of truth on LocalAIModel,
+    active model edits trigger inference reload, explicit dtype is passed alongside
+    BitsAndBytesConfig, and warmup OOMs degrade gracefully.
     """
 
-    def test_selecting_nf4_when_load_in_4bit_was_false_preserves_nf4_and_vice_versa(self):
+    def test_quantization_mode_persists_cleanly_without_legacy_flag_interference(self):
         from llm_api.models import LocalAIModel
 
-        # Case 1: Model previously saved as unquantized ('none', load_in_4bit=False).
-        # Admin user selects 'nf4' in dropdown without manually ticking load_in_4bit.
         m = LocalAIModel.objects.create(
             name="Gemma 4 12B",
             hf_model_id="google/gemma-4-12B-it",
             quantization_mode=LocalAIModel.QuantizationMode.NONE,
-            load_in_4bit=False,
         )
         m_from_db = LocalAIModel.objects.get(pk=m.pk)
         m_from_db.quantization_mode = LocalAIModel.QuantizationMode.NF4
-        # Simulate Admin form leaving load_in_4bit=False while changing quantization_mode='nf4'
         m_from_db.save()
 
         m_reloaded = LocalAIModel.objects.get(pk=m.pk)
         self.assertEqual(m_reloaded.quantization_mode, LocalAIModel.QuantizationMode.NF4)
-        self.assertTrue(m_reloaded.load_in_4bit)
-
-        # Case 2: Model previously saved with non-4bit mode ('gguf_q4_k_m', load_in_4bit=False).
-        # User ticks load_in_4bit=True -> upgrades quantization_mode to NF4.
-        m_reloaded.quantization_mode = LocalAIModel.QuantizationMode.GGUF_Q4_K_M
-        m_reloaded.load_in_4bit = False
-        m_reloaded.save()
-
-        m_from_db2 = LocalAIModel.objects.get(pk=m.pk)
-        self.assertEqual(m_from_db2.quantization_mode, LocalAIModel.QuantizationMode.GGUF_Q4_K_M)
-        self.assertFalse(m_from_db2.load_in_4bit)
-
-        m_from_db2.load_in_4bit = True
-        m_from_db2.save()
-        m_final = LocalAIModel.objects.get(pk=m.pk)
-        self.assertEqual(m_final.quantization_mode, LocalAIModel.QuantizationMode.NF4)
-        self.assertTrue(m_final.load_in_4bit)
 
     @override_settings(ENABLE_HOSTING_BACKEND_SYNC=True)
     def test_editing_active_local_model_quantization_triggers_inference_reload(self):
@@ -2564,7 +2537,6 @@ class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
             name="Gemma 4 12B",
             hf_model_id="google/gemma-4-12B-it",
             quantization_mode=LocalAIModel.QuantizationMode.NONE,
-            load_in_4bit=False,
         )
         with patch("requests.post"), \
              patch("llm_api.ollama_client.stop_container"), \
@@ -2583,7 +2555,7 @@ class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
                 timeout=10,
             )
 
-    def test_load_models_passes_dtype_with_nf4_honors_load_in_4bit_fallback_and_reports_oom_context(self):
+    def test_load_models_passes_dtype_with_nf4_and_reports_oom_context(self):
         import torch
         from unittest.mock import MagicMock, patch
         from llm_api.ai_service import AIService
@@ -2595,7 +2567,6 @@ class WS46QuantizationSyncAndVRAMHeadroomTests(TestCase):
             hf_model_id="google/gemma-4-12B-it",
             quantization_mode=LocalAIModel.QuantizationMode.NF4,
             compute_dtype="bfloat16",
-            load_in_4bit=True,
         )
         cfg = SystemConfiguration.get_solo()
         cfg.hosting_backend = "pytorch"

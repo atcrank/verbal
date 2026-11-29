@@ -146,7 +146,7 @@ class LocalAIModelAdmin(admin.ModelAdmin):
             'fields': ('name', 'hf_model_id', 'description', 'context_window'),
         }),
         ('Precision & Quantization', {
-            'fields': ('quantization_mode', 'compute_dtype', 'load_in_4bit'),
+            'fields': ('quantization_mode', 'compute_dtype'),
             'description': 'Choose the tensor quantization strategy (e.g. 4-bit NF4, 8-bit, or unquantized FP16/BF16).'
         }),
         ('Container & vLLM / GGUF Overrides', {
