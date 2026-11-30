@@ -1,12 +1,11 @@
 """
-Compatibility shims and package guardrails for PyTorch, transformers, and sentence-transformers.
+Runtime guardrails for PyTorch, transformers, and sentence-transformers under CUDA 12.8.
 
 Why this module exists:
-1. PyTorch < 2.9 polyfills: Newer `transformers` releases (>= 4.48 / 5.x) probe FP8 symbols
-   (`torch.float8_e8m0fnu`, `torch.nn.functional.ScalingType`, `scaled_group_mm`) that do not
-   exist in PyTorch 2.6–2.8 (used here for CUDA 12.x compatibility).
-2. Unconditional `torchao` quarantine (unless `VERBAL_ALLOW_TORCHAO=1`):
-   - Reason uses BitsAndBytes (`nf4`, `fp4`, `int8`), AWQ, GPTQ, or GGUF—never `torchao`.
+1. Unconditional `torchao` quarantine (unless `VERBAL_ALLOW_TORCHAO=1`):
+   - Reason targets CUDA 12.8 (`torch>=2.6.0,<2.9.0`) and uses BitsAndBytes (`nf4`, `fp4`, `int8`),
+     AWQ, GPTQ, or GGUF—never `torchao`. Rather than monkey-patching PyTorch 2.9+ FP8/C++ symbols
+     onto older `torch` builds, `torchao` is uninstalled at deploy time and blocked at import time.
    - `torchao` uses lazy top-level imports in `torchao/__init__.py`, so a naive `try: import torchao`
      check succeeds at startup, leaving `transformers.utils.import_utils.is_torchao_available()` True.
    - Later, during Gemma 4 12B NF4 `from_pretrained(..., BitsAndBytesConfig(...))`, `transformers`
@@ -19,8 +18,9 @@ Why this module exists:
    - Setting `sys.modules["torchao"] = None` per PEP 451 makes `importlib.util.find_spec("torchao")`
      return `None` and halts any `import torchao` with `ModuleNotFoundError` without executing any
      `torchao` Python or C++ code, even if a transitive dependency reinstalled `torchao` in the venv.
+2. CUDA allocator environment sanitization, library telemetry lockdown, and `< 20 GiB` / quantized
+   `caching_allocator_warmup` protection for 16 GB GPUs.
 """
-from enum import Enum
 import logging
 import os
 import sys
@@ -209,40 +209,10 @@ def patch_transformers_allocator_warmup(force_import: bool = False) -> None:
 def apply_torch_compatibility_shims() -> None:
     """
     Applies `torchao` import quarantine, CUDA allocator env sanitization, third-party
-    telemetry/network guardrails, and runtime PyTorch symbol polyfills.
+    telemetry/network guardrails, and `< 20 GiB` / quantized allocator warmup protection.
     Idempotent and safe to invoke at early Django settings startup as well as service modules.
     """
-    # Always quarantine torchao, sanitize CUDA allocator env, and lock down telemetry first
     quarantine_torchao()
     sanitize_cuda_allocator_env()
     enforce_library_network_guardrails()
     patch_transformers_allocator_warmup(force_import=False)
-
-    try:
-        import torch
-        import torch.nn.functional as F
-
-        # 1. Polyfill float8_e8m0fnu if missing (transformers FP8 dtype check)
-        if not hasattr(torch, "float8_e8m0fnu"):
-            setattr(torch, "float8_e8m0fnu", None)
-
-        # 2. Polyfill ScalingType and _ScalingType on torch.nn.functional
-        if not hasattr(F, "ScalingType"):
-            class ScalingType(Enum):
-                TensorWise = 0
-                RowWise = 1
-                BlockWise1x16 = 2
-                BlockWise1x32 = 3
-                BlockWise1x128 = 4
-                BlockWise128x128 = 5
-
-            setattr(F, "ScalingType", ScalingType)
-            setattr(F, "_ScalingType", ScalingType)
-
-        # 3. Polyfill scaled_group_mm and scaled_grouped_mm stubs if missing
-        if not hasattr(F, "scaled_group_mm"):
-            setattr(F, "scaled_group_mm", None)
-        if not hasattr(F, "scaled_grouped_mm"):
-            setattr(F, "scaled_grouped_mm", None)
-    except ImportError:
-        pass

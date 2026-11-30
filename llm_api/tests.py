@@ -1365,26 +1365,18 @@ class CPUMiniModelAndResilienceTests(TestCase):
         self.assertIn("⚠ Missing (/srv/reason/models/missing.gguf)", str(html_missing))
         self.assertIn("#d97706", str(html_missing))
 
-    def test_torch_compatibility_shims_polyfilled(self):
+    def test_torch_compatibility_shims_quarantine_torchao_without_fake_fp8_polyfills(self):
+        import sys
         import torch
         import torch.nn.functional as F
         from llm_api.torch_compat import apply_torch_compatibility_shims
 
         apply_torch_compatibility_shims()
 
-        self.assertTrue(hasattr(torch, "float8_e8m0fnu"))
-        self.assertTrue(hasattr(F, "ScalingType"))
-        self.assertTrue(hasattr(F, "_ScalingType"))
-        self.assertTrue(hasattr(F, "scaled_group_mm"))
-        self.assertTrue(hasattr(F, "scaled_grouped_mm"))
-
-        # Verify from-import works seamlessly as expected by torchao/transformers
-        from torch.nn.functional import ScalingType, _ScalingType, scaled_group_mm, scaled_grouped_mm
-        self.assertEqual(ScalingType.TensorWise.value, 0)
-        self.assertEqual(ScalingType.RowWise.value, 1)
-        self.assertEqual(ScalingType.BlockWise1x16.value, 2)
-        self.assertIsNone(scaled_group_mm)
-        self.assertIsNone(scaled_grouped_mm)
+        # torchao is quarantined rather than monkey-patching fake PyTorch 2.9+ FP8 attributes onto torch < 2.9
+        self.assertIsNone(sys.modules.get("torchao"))
+        if tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2]) < (2, 9):
+            self.assertFalse(hasattr(F, "_ScalingType"))
 
     def test_load_models_prioritizes_local_files_only(self):
         from unittest.mock import patch, MagicMock
