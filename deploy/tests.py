@@ -2136,10 +2136,13 @@ class TestWS45SystemdRoleAndTelemetryHardening(SimpleTestCase):
             "web",
         )
 
-    def test_inference_unit_enables_pytorch_cuda_expandable_segments(self):
-        """Verifies reason-inference.service sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True for 16 GB VRAM headroom."""
+    def test_inference_unit_omits_unsupported_cuda_expandable_segments(self):
+        """
+        WS47: Verifies reason-inference.service does NOT inject PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,
+        which triggers 'RuntimeError: Operation not supported by CUDA driver' on WSL2 and non-VMM CUDA drivers.
+        """
         units = generate_systemd_units()
-        self.assertIn("Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", units["reason-inference.service"])
+        self.assertNotIn("expandable_segments", units["reason-inference.service"])
 
 
 
