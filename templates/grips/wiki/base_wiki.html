@@ -7,7 +7,8 @@
     <meta name="csrf-token" content="{{ csrf_token }}">
     <title>{% block title %}Grips OKF Wiki | Verbal{% endblock %}</title>
     
-    <!-- Milkdown Crepe CSS -->
+    <!-- KaTeX & Milkdown Crepe CSS -->
+    <link rel="stylesheet" href="{% static 'vendor/katex/katex.min.css' %}">
     <link rel="stylesheet" href="{% static 'vendor/milkdown/crepe.css' %}">
 
     <!-- Datastar for reactive hypermedia interactions -->

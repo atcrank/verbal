@@ -223,7 +223,7 @@ def seed_tools(ToolDefinition):
     TOOL_CLASSIFICATIONS = {
         # Action Hooks
         "handle_research": ("READ_ONLY", "STANDARD"),
-        "handle_execution_plan": ("READ_ONLY", "STANDARD"),
+        "handle_execution_plan": ("CODE_EXECUTION", "TRUSTED"),
         "handle_difficult_prompt": ("READ_ONLY", "STANDARD"),
         "handle_result_critique": ("READ_ONLY", "STANDARD"),
         "python_sandbox": ("CODE_EXECUTION", "TRUSTED"),

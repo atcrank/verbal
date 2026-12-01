@@ -105,7 +105,10 @@ class ConceptNodeAdmin(admin.ModelAdmin):
         try:
             import markdown
             html = markdown.markdown(obj.narrative_content, extensions=['fenced_code', 'tables'])
-            return mark_safe(f'<div style="background-color: #f9f9f9; padding: 15px; border: 1px solid #ccc; border-radius: 5px;">{html}</div>')
+            return mark_safe(
+                f'<div style="background-color: var(--darkened-bg, #f9f9f9); color: var(--body-fg, #111827); '
+                f'padding: 15px; border: 1px solid var(--hairline-color, #ccc); border-radius: 5px;">{html}</div>'
+            )
         except ImportError:
             return mark_safe(f"<pre style='white-space: pre-wrap;'>{obj.narrative_content}</pre>")
             

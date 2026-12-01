@@ -1,7 +1,64 @@
 from django.contrib import admin, messages
 from django import forms
 from django.core.exceptions import ValidationError
-from .models import CognitiveBlueprint, ReasoningStep, ModerationList, ResponseSchema
+from .governance import (
+    SCHEMA_GOVERNANCE_REQUIREMENTS,
+    ToolCapability,
+    get_lockdown_level,
+    is_capability_clamped_by_host,
+)
+from .models import CognitiveBlueprint, ReasoningStep, ModerationList, ResponseSchema, ToolDefinition
+
+
+class GovernanceAwareToolChoiceField(forms.ModelMultipleChoiceField):
+    def label_from_instance(self, obj):
+        base_label = str(obj)
+        clamped, _ = is_capability_clamped_by_host(getattr(obj, "capability_category", ToolCapability.READ_ONLY))
+        if clamped:
+            level = get_lockdown_level()
+            return f"🔒 [BLOCKED in {level}] {base_label}"
+        return base_label
+
+
+class GovernanceAwareSchemaChoiceField(forms.ModelChoiceField):
+    def label_from_instance(self, obj):
+        base_label = str(obj)
+        schema_key = getattr(obj, "pydantic_model_name", None) or obj.name
+        req = SCHEMA_GOVERNANCE_REQUIREMENTS.get(schema_key)
+        if req:
+            clamped, _ = is_capability_clamped_by_host(req[0])
+            if clamped:
+                level = get_lockdown_level()
+                return f"🔒 [BLOCKED in {level}] {base_label}"
+        return base_label
+
+
+class ReasoningStepAdminForm(forms.ModelForm):
+    class Meta:
+        model = ReasoningStep
+        fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "available_tools" in self.fields:
+            orig_tools = self.fields["available_tools"]
+            self.fields["available_tools"] = GovernanceAwareToolChoiceField(
+                queryset=orig_tools.queryset,
+                required=orig_tools.required,
+                widget=orig_tools.widget,
+                label=orig_tools.label,
+                help_text=orig_tools.help_text,
+            )
+        if "output_schema" in self.fields:
+            orig_schema = self.fields["output_schema"]
+            self.fields["output_schema"] = GovernanceAwareSchemaChoiceField(
+                queryset=orig_schema.queryset,
+                required=orig_schema.required,
+                empty_label=orig_schema.empty_label,
+                widget=orig_schema.widget,
+                label=orig_schema.label,
+                help_text=orig_schema.help_text,
+            )
 
 
 class CognitiveBlueprintForm(forms.ModelForm):
@@ -27,6 +84,7 @@ class ReasoningStepFormSet(forms.models.BaseInlineFormSet):
 
 class ReasoningStepInline(admin.StackedInline):
     model = ReasoningStep
+    form = ReasoningStepAdminForm
     formset = ReasoningStepFormSet
     extra = 1
     fk_name = 'blueprint'
@@ -166,6 +224,7 @@ def prune_variant_lineages(modeladmin, request, queryset):
 
 @admin.register(ReasoningStep)
 class ReasoningStepAdmin(admin.ModelAdmin):
+    form = ReasoningStepAdminForm
     list_display = ('name', 'blueprint', 'is_canonical', 'is_active', 'lineage_depth', 'is_pending_review', 'proposed_by')
     list_filter = ('blueprint', 'is_canonical', 'is_active', 'is_pending_review', 'proposed_by')
     actions = [evolve_step, activate_variant_retire_parent, reject_variant, prune_variant_lineages]
@@ -188,3 +247,28 @@ class ModerationListAdmin(admin.ModelAdmin):
 @admin.register(ResponseSchema)
 class ResponseSchemaAdmin(admin.ModelAdmin):
     search_fields = ('name', 'description')
+
+
+@admin.register(ToolDefinition)
+class ToolDefinitionAdmin(admin.ModelAdmin):
+    list_display = (
+        'name',
+        'tool_type',
+        'capability_category',
+        'required_clearance',
+        'is_active',
+        'host_policy_status',
+    )
+    list_filter = ('tool_type', 'capability_category', 'required_clearance', 'is_active')
+    search_fields = ('name', 'description', 'python_path')
+
+    def host_policy_status(self, obj):
+        clamped, _ = is_capability_clamped_by_host(obj.capability_category)
+        level = get_lockdown_level()
+        if clamped:
+            return f"🔒 BLOCKED ({level})"
+        if not obj.is_active:
+            return "⏸️ INACTIVE"
+        return f"✅ PERMITTED ({level})"
+
+    host_policy_status.short_description = "Host Lockdown Status"

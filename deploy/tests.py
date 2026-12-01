@@ -92,6 +92,11 @@ class TestNginxConfigGeneration(SimpleTestCase):
         self.assertIn("proxy_set_header Connection $connection_upgrade;", self.conf)
         self.assertIn(f"server 127.0.0.1:{self.granian_port};", self.conf)
 
+    def test_static_mjs_served_with_javascript_mime_type(self):
+        """Ensures .mjs ES module bundles are served as text/javascript rather than application/octet-stream under nosniff."""
+        self.assertIn("default_type text/javascript;", self.conf)
+        self.assertIn(r"location ~* ^/static/(.*\.mjs)$", self.conf)
+
 
 class TestSystemdUnitsGeneration(SimpleTestCase):
     """Verifies that systemd unit templates configure appropriate roles and process isolation."""

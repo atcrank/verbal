@@ -59,6 +59,67 @@ DEV_SELF_MOD_MODELS: frozenset[str] = frozenset({
     "metacognition.reasoningstep",
 })
 
+# Governance classification for Pydantic ResponseSchema action handlers (SCHEMA_ACTION_HANDLERS)
+SCHEMA_GOVERNANCE_REQUIREMENTS: dict[str, tuple[ToolCapability, ClearanceLevel]] = {
+    "ExecutionPlan": (ToolCapability.CODE_EXECUTION, ClearanceLevel.TRUSTED),
+    "PromptVariant": (ToolCapability.META_GOVERNANCE, ClearanceLevel.ADMIN),
+    "CognitiveBlueprintProposal": (ToolCapability.META_GOVERNANCE, ClearanceLevel.ADMIN),
+    "GripsExpansionProposal": (ToolCapability.STATE_MUTATION, ClearanceLevel.STANDARD),
+    "TaskQueue": (ToolCapability.STATE_MUTATION, ClearanceLevel.STANDARD),
+}
+
+
+def is_capability_clamped_by_host(capability: str) -> tuple[bool, str]:
+    """
+    Checks Tier 1 host environment ceiling clamps independent of user clearance.
+    Returns (is_clamped, reason).
+    """
+    lockdown_level = get_lockdown_level()
+    if capability == ToolCapability.CODE_EXECUTION:
+        if not getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False):
+            return (
+                True,
+                f"Requires code execution, which is disabled by system policy ({lockdown_level}).",
+            )
+    elif capability == ToolCapability.META_GOVERNANCE:
+        if not getattr(settings, "ALLOW_AGENT_SELF_MODIFICATION", False):
+            return (
+                True,
+                f"Requires agent self-modification, which is blocked in {lockdown_level} mode.",
+            )
+    return (False, "")
+
+
+def is_schema_action_permitted(
+    schema_name: str,
+    user: Optional[User] = None,
+    *,
+    enforce_user_clearance: bool = True,
+) -> tuple[bool, str]:
+    """
+    Evaluates whether a ResponseSchema / SCHEMA_ACTION_HANDLERS target is permitted
+    under the active 3-tier governance policy.
+    """
+    req = SCHEMA_GOVERNANCE_REQUIREMENTS.get(schema_name)
+    if not req:
+        return (True, "Permitted")
+
+    capability, required_clearance = req
+    clamped, clamp_reason = is_capability_clamped_by_host(capability)
+    if clamped:
+        return (False, f"Schema '{schema_name}': {clamp_reason}")
+
+    lockdown_level = get_lockdown_level()
+    if enforce_user_clearance and user is not None and lockdown_level != LockdownLevel.DEVELOPMENT:
+        user_clearance = get_user_clearance(user)
+        if CLEARANCE_RANKS.get(user_clearance, 1) < CLEARANCE_RANKS.get(required_clearance, 1):
+            return (
+                False,
+                f"User clearance '{user_clearance}' is insufficient for schema '{schema_name}' (requires '{required_clearance}').",
+            )
+
+    return (True, "Permitted")
+
 
 def get_allowed_write_models() -> frozenset[str]:
     """
@@ -280,6 +341,26 @@ def evaluate_blueprint_governance(blueprint, user: Optional[User] = None) -> dic
                 reasons = [r for t, r in step_blocked if t in substantive]
                 dead_step_reasons.append(f"Step '{step.name}': {'; '.join(reasons)}")
 
+        # Check ResponseSchema / SCHEMA_ACTION_HANDLERS attached to this step
+        if getattr(step, "output_schema_id", None) and step.output_schema:
+            schema_key = (
+                getattr(step.output_schema, "pydantic_model_name", None)
+                or step.output_schema.name
+            )
+            schema_ok, schema_reason = is_schema_action_permitted(schema_key, user)
+            if not schema_ok:
+                has_dead_step = True
+                req_cap = SCHEMA_GOVERNANCE_REQUIREMENTS.get(
+                    schema_key, (ToolCapability.READ_ONLY, ClearanceLevel.STANDARD)
+                )[0]
+                proxy_tool = type(
+                    "_SchemaProxy",
+                    (),
+                    {"name": schema_key, "capability_category": req_cap},
+                )()
+                blocked_tools.append((proxy_tool, schema_reason))
+                dead_step_reasons.append(f"Step '{step.name}': {schema_reason}")
+
         # Check sub-blueprint recursively if attached
         if getattr(step, "sub_blueprint_id", None) and step.sub_blueprint:
             sub_eval = evaluate_blueprint_governance(step.sub_blueprint, user)
@@ -292,8 +373,9 @@ def evaluate_blueprint_governance(blueprint, user: Optional[User] = None) -> dic
         is_locked = True
         is_degraded = False
         badge_text = "🔒 Locked"
-        if any("code execution" in r.lower() for r in dead_step_reasons) or any(
-            t.capability_category == ToolCapability.CODE_EXECUTION for t, _ in blocked_tools
+        if any("disabled by system policy" in r.lower() for r in dead_step_reasons) or (
+            not getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False)
+            and any(t.capability_category == ToolCapability.CODE_EXECUTION for t, _ in blocked_tools)
         ):
             tooltip = f"Locked: Requires Code Execution clearance which is blocked by system policy ({lockdown_level})."
         elif dead_step_reasons:

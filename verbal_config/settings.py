@@ -10,10 +10,14 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
+import mimetypes
 from pathlib import Path
 import os
 import sys
 from urllib.parse import urlparse
+
+# Ensure .mjs ES module bundles are always served as text/javascript under X-Content-Type-Options: nosniff
+mimetypes.add_type("text/javascript", ".mjs")
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent

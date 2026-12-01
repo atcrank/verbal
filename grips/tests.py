@@ -715,4 +715,102 @@ class WikiRestrictedAndSymlinkResilienceTests(TestCase):
                 self.assertIn("Locational marginal pricing", page_res.content.decode("utf-8"))
 
 
+class WS49WikiRenderingAndStaticAssetsTests(TestCase):
+    """
+    Regression tests for WS49:
+    - Ensures crepe.css has zero mid-file or bare npm @import rules and katex.min.css is linked cleanly.
+    - Ensures crepe.bundle.js exists alongside crepe.bundle.mjs and page.html loads it via lazy dynamic import().
+    - Ensures ConceptNode structured_claims as well as unexported Document (doc-<id>) and Reference (ref-<id>)
+      pages render full content on /wiki/... in Restricted mode without disk files.
+    """
+
+    def test_crepe_css_and_js_bundle_avoid_midfile_imports_and_mjs_mime_block(self):
+        import re
+        from django.conf import settings
+
+        css_path = settings.BASE_DIR / "static" / "vendor" / "milkdown" / "crepe.css"
+        js_bundle = settings.BASE_DIR / "static" / "vendor" / "milkdown" / "crepe.bundle.js"
+        katex_css = settings.BASE_DIR / "static" / "vendor" / "katex" / "katex.min.css"
+
+        self.assertTrue(css_path.is_file())
+        self.assertTrue(js_bundle.is_file(), "crepe.bundle.js must exist so Nginx serves application/javascript")
+        self.assertTrue(katex_css.is_file())
+
+        css_text = css_path.read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"^\s*@import\b", css_text, re.MULTILINE),
+            "crepe.css must not contain mid-file or bare npm @import directives",
+        )
+
+    def test_wiki_page_renders_claims_documents_references_and_clean_module_loader(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from background_resources.models import Document
+        from grips.models import ConceptNode, Domain
+        from grobid_client.models import Reference
+
+        domain = Domain.objects.create(name="Grid Resilience", description="Power systems")
+        ConceptNode.objects.create(
+            domain=domain,
+            slug="frequency-droop-control",
+            title="Frequency Droop Control",
+            focus_hint="Primary frequency response",
+            narrative_content="Proportional governor control stabilizes grid frequency after contingency.",
+            structured_claims=[
+                {"subject": "Governor droop", "predicate": "stabilizes", "object": "system frequency"},
+            ],
+        )
+
+        doc = Document.objects.create(
+            title="Stochastic Unit Commitment Under Wind Uncertainty",
+            author="A. Researcher",
+            file=SimpleUploadedFile("wind.pdf", b"%PDF-1.4 mock", content_type="application/pdf"),
+        )
+        ref = Reference.objects.create(
+            document=doc,
+            title="Stochastic Unit Commitment Under Wind Uncertainty",
+            authors="A. Researcher, B. Coauthor",
+            year="2025",
+            abstract="Formulates two-stage stochastic reserve scheduling for high-wind power systems.",
+        )
+        cited_only = Reference.objects.create(
+            title="Foundations of Convex Dispatch",
+            authors="C. Pioneer",
+            year="2019",
+            abstract="Establishes convex relaxation bounds for AC optimal power flow.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_root = Path(tmpdir) / "no_okf_dir" / "grips_okf"
+            with self.settings(VERBAL_LOCKDOWN_LEVEL="RESTRICTED", ALLOW_MODEL_CODE_EXECUTION=False), \
+                 patch("grips.wiki_service.get_wiki_root", return_value=missing_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=missing_root):
+                # 1. Concept page renders H1, narrative, structured claims, katex CSS link, and .js dynamic import
+                c_res = self.client.get("/wiki/frequency-droop-control/")
+                self.assertEqual(c_res.status_code, 200)
+                c_html = c_res.content.decode("utf-8")
+                self.assertIn("Proportional governor control stabilizes grid frequency", c_html)
+                self.assertIn("Governor droop", c_html)
+                self.assertIn("vendor/milkdown/crepe.bundle.js", c_html)
+                self.assertNotIn("vendor/milkdown/crepe.bundle.mjs", c_html)
+                self.assertIn("vendor/katex/katex.min.css", c_html)
+
+                # 2. Unexported Document page renders title & Grobid abstract
+                d_res = self.client.get(f"/wiki/doc-{doc.id}/")
+                self.assertEqual(d_res.status_code, 200)
+                d_html = d_res.content.decode("utf-8")
+                self.assertIn("Stochastic Unit Commitment Under Wind Uncertainty", d_html)
+                self.assertIn("two-stage stochastic reserve scheduling", d_html)
+
+                # 3. Unexported Reference page renders title & abstract
+                r_res = self.client.get(f"/wiki/ref-{cited_only.id}/")
+                self.assertEqual(r_res.status_code, 200)
+                r_html = r_res.content.decode("utf-8")
+                self.assertIn("Foundations of Convex Dispatch", r_html)
+                self.assertIn("convex relaxation bounds for AC optimal power flow", r_html)
+
+
+
 

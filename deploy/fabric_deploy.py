@@ -580,6 +580,18 @@ server {{
 
     client_max_body_size 100M;
 
+    # Static ES Module bundles (.mjs) — ensure text/javascript even if OS mime.types omits mjs
+    location ~* ^/static/(.*\\.mjs)$ {{
+        alias {static_dir}/$1;
+        default_type text/javascript;
+        types {{ text/javascript mjs; }}
+        expires 30d;
+        access_log off;
+        add_header Cache-Control "public, max-age=2592000";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+    }}
+
     # Static Assets (collected via collectstatic)
     location /static/ {{
         alias {static_dir}/;
