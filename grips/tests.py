@@ -811,6 +811,104 @@ class WS49WikiRenderingAndStaticAssetsTests(TestCase):
                 self.assertIn("Foundations of Convex Dispatch", r_html)
                 self.assertIn("convex relaxation bounds for AC optimal power flow", r_html)
 
+    def test_export_okf_admin_action_enqueues_task_and_commits_git_reflog_without_home_gitconfig(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from django.contrib.auth.models import User
+        from django.core.management import call_command
+        from grips.models import ConceptNode, Domain, KnowledgeEdge
+        from grips.wiki_service import get_wiki_reflog, save_and_commit_page
+        from grobid_client.models import Reference
+
+        admin_user = User.objects.create_superuser(
+            username="okf_export_admin",
+            email="okf_admin@verbal.local",
+            password="password123",
+        )
+        domain = Domain.objects.create(name="Socio-Technical Systems", description="Systems modeling")
+        node_1 = ConceptNode.objects.create(
+            domain=domain,
+            slug="feedback-stabilization",
+            title="Feedback Stabilization",
+            focus_hint="Negative feedback loops",
+            narrative_content="Negative feedback dampens exogenous disturbances.",
+            structured_claims=[{"subject": "Negative feedback", "predicate": "dampens", "object": "disturbances"}],
+        )
+        node_2 = ConceptNode.objects.create(
+            domain=domain,
+            slug="oscillatory-delay",
+            title="Oscillatory Delay",
+            narrative_content="Information delays induce limit-cycle oscillations.",
+        )
+        KnowledgeEdge.objects.create(
+            source=node_1,
+            target=node_2,
+            relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+            justification="Excessive delay destabilizes negative feedback.",
+        )
+        ref = Reference.objects.create(
+            title="System Dynamics Foundations",
+            authors="J. Forrester",
+            year="1961",
+        )
+
+        self.client.force_login(admin_user)
+
+        # 1. DomainAdmin & ConceptNodeAdmin action enqueues task_export_okf (even with 0 checkboxes selected!)
+        with patch("grips.admin.task_export_okf") as mock_export_task:
+            res_unselected = self.client.post(
+                "/admin/grips/domain/",
+                {"action": "export_okf_workspace_action", "index": "0"},
+                follow=True,
+            )
+            self.assertEqual(res_unselected.status_code, 200)
+            self.assertEqual(mock_export_task.enqueue.call_count, 1)
+
+            res_selected = self.client.post(
+                "/admin/grips/conceptnode/",
+                {
+                    "action": "export_okf_workspace_action",
+                    "_selected_action": [str(node_1.id)],
+                    "index": "0",
+                },
+                follow=True,
+            )
+            self.assertEqual(res_selected.status_code, 200)
+            self.assertEqual(mock_export_task.enqueue.call_count, 2)
+
+        # 2. Execute export_okf into an empty isolated workspace with HOME=/nonexistent (simulating ProtectHome=yes)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            isolated_wiki = Path(tmpdir) / "shared" / "workspaces" / "grips_okf"
+            with patch("grips.wiki_service.get_wiki_root", return_value=isolated_wiki), \
+                 patch.dict(os.environ, {"HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1"}):
+                call_command("export_okf")
+
+                exported_md = isolated_wiki / "concepts" / "socio-technical-systems" / "abstract" / "feedback-stabilization.md"
+                self.assertTrue(exported_md.is_file())
+                self.assertIn("Negative feedback dampens exogenous disturbances.", exported_md.read_text(encoding="utf-8"))
+
+                reflog = get_wiki_reflog(limit=5)
+                self.assertEqual(len(reflog), 1)
+                self.assertEqual(reflog[0]["message"], "Automated OKF Export")
+
+                # Human edit to a reference page must be preserved on subsequent export_okf runs
+                ref_files = list((isolated_wiki / "references").glob(f"ref-{ref.id}-*.md"))
+                self.assertEqual(len(ref_files), 1)
+                ref_rel = str(ref_files[0].relative_to(isolated_wiki))
+                save_and_commit_page(
+                    rel_path=ref_rel,
+                    content="---\ntype: reference\ntitle: System Dynamics Foundations\n---\n\n# System Dynamics Foundations\n\nHuman curated commentary.\n",
+                    author_name="Human Editor",
+                    author_email="human@verbal.local",
+                    message="Annotate Forrester reference",
+                )
+
+                call_command("export_okf")
+                self.assertIn("Human curated commentary.", ref_files[0].read_text(encoding="utf-8"))
+
+
 
 
 
