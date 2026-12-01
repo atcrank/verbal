@@ -1,7 +1,9 @@
 import json
 import logging
+import threading
+from contextlib import contextmanager
 from typing import Optional, Iterator, Dict, Any, Tuple
-from django.db import transaction
+from django.db import connection, connections, transaction
 
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
@@ -22,6 +24,36 @@ class DjangoCheckpointer(BaseCheckpointSaver):
 
     def __init__(self, serializer: Optional[SerializerProtocol] = None):
         super().__init__(serde=serializer or JsonPlusSerializer())
+        self._owner_thread_id = threading.get_ident()
+
+    @contextmanager
+    def _db_scope(self):
+        """
+        Isolates AgentCheckpoint persistence onto autocommit connections so:
+        1. Calls from a thread inside an uncommitted transaction (e.g. graph.update_state
+           inside a Django TestCase or transaction.atomic block) commit on a short-lived
+           autocommit connection without holding uncommitted row locks that would deadlock
+           LangGraph's BackgroundExecutor put_writes worker threads, and without sharing
+           a single psycopg cursor across concurrent threads.
+        2. Ephemeral BackgroundExecutor worker threads close their thread-local PostgreSQL
+           connection on exit so production runs never leak idle connections.
+        """
+        is_worker_thread = threading.get_ident() != self._owner_thread_id
+        current_conn = connections["default"]
+        if current_conn.in_atomic_block:
+            temp_conn = connections.create_connection("default")
+            connections["default"] = temp_conn
+            try:
+                yield
+            finally:
+                connections["default"] = current_conn
+                temp_conn.close()
+        else:
+            try:
+                yield
+            finally:
+                if is_worker_thread:
+                    connections.close_all()
 
     def get_tuple(self, config: dict) -> Optional[CheckpointTuple]:
         """
@@ -36,11 +68,12 @@ class DjangoCheckpointer(BaseCheckpointSaver):
         checkpoint_id = config["configurable"].get("checkpoint_id")
         
         try:
-            if checkpoint_id:
-                record = AgentCheckpoint.objects.get(thread_id=thread_id, checkpoint_id=checkpoint_id)
-            else:
-                # Get the most recent checkpoint for this thread
-                record = AgentCheckpoint.objects.filter(thread_id=thread_id).first()
+            with self._db_scope():
+                if checkpoint_id:
+                    record = AgentCheckpoint.objects.get(thread_id=thread_id, checkpoint_id=checkpoint_id)
+                else:
+                    # Get the most recent checkpoint for this thread
+                    record = AgentCheckpoint.objects.filter(thread_id=thread_id).first()
                 
             if not record:
                 return None
@@ -110,15 +143,18 @@ class DjangoCheckpointer(BaseCheckpointSaver):
             
         thread_id = config["configurable"]["thread_id"]
         
-        qs = AgentCheckpoint.objects.filter(thread_id=thread_id)
-        
-        if before and "configurable" in before and "checkpoint_id" in before["configurable"]:
-            qs = qs.filter(checkpoint_id__lt=before["configurable"]["checkpoint_id"])
-            
-        if limit:
-            qs = qs[:limit]
-            
-        for record in qs:
+        with self._db_scope():
+            qs = AgentCheckpoint.objects.filter(thread_id=thread_id)
+
+            if before and "configurable" in before and "checkpoint_id" in before["configurable"]:
+                qs = qs.filter(checkpoint_id__lt=before["configurable"]["checkpoint_id"])
+
+            if limit:
+                qs = qs[:limit]
+
+            records = list(qs)
+
+        for record in records:
             import base64
             state_data_val = record.state_json.get("data")
             meta_data_val = record.metadata_json.get("data")
@@ -174,7 +210,7 @@ class DjangoCheckpointer(BaseCheckpointSaver):
         meta_data = base64.b64encode(meta_data_bytes).decode('ascii')
         
         try:
-            with transaction.atomic():
+            with self._db_scope(), transaction.atomic():
                 record, _ = AgentCheckpoint.objects.get_or_create(
                     thread_id=thread_id,
                     checkpoint_id=checkpoint_id,
@@ -234,7 +270,7 @@ class DjangoCheckpointer(BaseCheckpointSaver):
             })
 
         try:
-            with transaction.atomic():
+            with self._db_scope(), transaction.atomic():
                 record, created = AgentCheckpoint.objects.get_or_create(
                     thread_id=thread_id,
                     checkpoint_id=checkpoint_id,

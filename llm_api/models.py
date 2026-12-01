@@ -115,7 +115,9 @@ class Conversation(models.Model):
                 turn_logs = [l for l in logs if getattr(l, 'log_kind', 'TURN') == 'TURN']
                 current_log = turn_logs[-1] if turn_logs else logs[-1]
 
-            while current_log:
+            visited_ids = set()
+            while current_log and current_log.id not in visited_ids:
+                visited_ids.add(current_log.id)
                 path.append(current_log)
                 parent_id = current_log.parent_log_id
                 current_log = log_dict.get(parent_id) or log_dict.get(str(parent_id)) if parent_id else None
@@ -165,7 +167,9 @@ class Conversation(models.Model):
                     "role": "user",
                     "content": log.user_prompt
                 })
-            if log.generated_response:
+            if log.generated_response and not str(log.generated_response).lstrip().startswith(
+                ('<div id="gen-stream-', '<div id="blueprint-exec-')
+            ):
                 messages.append({
                     "role": "assistant",
                     "content": log.generated_response

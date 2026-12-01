@@ -17,5 +17,10 @@ Conduct a standalone, careful architectural discussion and empirical browser che
 ## Tags
 demo_ui, metacognition, work_organisation, benchmarking, deploy, datastar, sse, granian, asgi, wsgi, architecture, discussion
 
+## Resolution (WS48 — 2026-11-30)
+Implemented dual-mode `DatastarSSE.streaming_response(request, sync_gen_fn, async_gen_fn=None)` in `metacognition/datastar.py`:
+- Under `ASGIRequest` (`granian --interface asgi`), `stream_generation` and `stream_blueprint` run native non-blocking `async def` SSE generators backed by `subscribe_pg_events_async(..., timeout=600.0)` (occupying zero worker threads and flushing every Datastar SSE patch immediately without `sync_to_async(list)` buffering), while synchronous SSE generators use chunk-by-chunk `sync_to_async(next)` streaming.
+- Under `WSGIRequest` (`manage.py runserver` and synchronous unit test clients), `sync_gen_fn()` executes directly with zero overhead.
+
 ## Status
-pending
+completed

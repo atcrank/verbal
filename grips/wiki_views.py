@@ -52,20 +52,44 @@ def _render_wikilinks_html(markdown_text: str) -> str:
 def wiki_index(request):
     """
     Landing page for the Grips OKF Wiki. Shows domain tree, statistics,
-    and recent activity stream.
+    and recent activity stream. Degrades cleanly when workspaces/grips_okf
+    is uninitialized or read-only (e.g. Restricted mode), falling back to
+    PostgreSQL ConceptNode records for unexported concepts.
     """
-    wiki_root = get_wiki_root()
-    domains = {}
+    from grips.wiki_service import clean_human_title
 
-    for concept_file in (wiki_root / 'concepts').rglob('*.md'):
-        parts = concept_file.relative_to(wiki_root / 'concepts').parts
-        if parts:
-            domain_name = parts[0].replace('-', ' ').title()
+    wiki_root = get_wiki_root().resolve()
+    domains: dict[str, list[dict[str, str]]] = {}
+    seen_slugs: set[str] = set()
+
+    concepts_dir = wiki_root / 'concepts'
+    if concepts_dir.is_dir():
+        for concept_file in concepts_dir.rglob('*.md'):
+            parts = concept_file.relative_to(concepts_dir).parts
+            if parts:
+                domain_name = parts[0].replace('-', ' ').title()
+                seen_slugs.add(concept_file.stem)
+                domains.setdefault(domain_name, []).append({
+                    'slug': concept_file.stem,
+                    'title': clean_human_title(concept_file.stem, concept_file.stem),
+                    'rel_path': str(concept_file.relative_to(wiki_root)),
+                })
+
+    try:
+        from grips.models import ConceptNode
+        for node in ConceptNode.objects.select_related('domain').all():
+            if node.slug in seen_slugs:
+                continue
+            domain_name = (node.domain.name if node.domain else 'Uncategorized').strip() or 'Uncategorized'
+            safe_domain = re.sub(r'[^a-zA-Z0-9]', '-', domain_name.lower())
+            seen_slugs.add(node.slug)
             domains.setdefault(domain_name, []).append({
-                'slug': concept_file.stem,
-                'title': concept_file.stem.replace('-', ' ').title(),
-                'rel_path': str(concept_file.relative_to(wiki_root)),
+                'slug': node.slug,
+                'title': clean_human_title(node.title, node.slug),
+                'rel_path': f"concepts/{safe_domain}/abstract/{node.slug}.md",
             })
+    except Exception:
+        pass
 
     recent_activity = get_wiki_reflog(limit=10)
 
@@ -140,7 +164,8 @@ def wiki_save(request, path=""):
         base_sha=base_sha
     )
 
-    return JsonResponse(result)
+    status_code = 200 if result.get('success', True) else 403
+    return JsonResponse(result, status=status_code)
 
 
 def wiki_query_links(request):
@@ -160,7 +185,6 @@ def wiki_live_search(request):
     """
     from metacognition.datastar import DatastarSSE
     from django.template.loader import render_to_string
-    from django.http import StreamingHttpResponse
 
     q = request.GET.get('q', '').strip()
     results = search_wiki_links(q, limit=12) if q else []
@@ -171,10 +195,7 @@ def wiki_live_search(request):
         request=request
     )
     sse_data = DatastarSSE.patch_elements(html, selector="#search-dropdown", mode="morph")
-    response = StreamingHttpResponse(iter([sse_data]), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    return DatastarSSE.streaming_response(request, lambda: iter([sse_data]))
 
 
 @ensure_csrf_cookie

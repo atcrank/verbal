@@ -171,6 +171,7 @@ def task_resume_blueprint_async(blueprint_id: int, thread_id: str, run_id: str, 
         publish_blueprint_event(run_id, "completed", {
             "blueprint_name": blueprint.name,
             "final_response": final_response,
+            "route_to": result_state.get("route_to"),
             "internal_monologue": monologue,
             "thread_id": thread_id,
             "run_id": run_id
@@ -342,7 +343,9 @@ def run_blueprint(blueprint_id: int,
             logger.info(f"Resuming interrupted graph for {blueprint.name}, next={current_state.next}")
             graph.update_state(config, {
                 "working_memory": [HumanMessage(content=user_prompt)],
-                "run_id": run_id
+                "run_id": run_id,
+                "last_log_id": initial_log_id or parent_log_id,
+                "initial_log_id": initial_log_id,
             })
             result_state = graph.invoke(None, config)
         else:
@@ -425,6 +428,7 @@ def run_blueprint(blueprint_id: int,
             "blueprint_name": blueprint.name,
             "conversation_id": str(conversation.id),
             "final_response": final_response,
+            "route_to": result_state.get("route_to"),
             "internal_monologue": monologue,
             "thread_id": thread_id,
             "run_id": run_id

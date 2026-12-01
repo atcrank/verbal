@@ -143,3 +143,57 @@ class DatastarSSE:
 
         lines.append("\n")
         return "\n".join(lines)
+
+    @classmethod
+    def keepalive(cls) -> str:
+        """
+        SSE comment frame to prevent reverse proxies (Nginx) and browsers from closing
+        long-running generation streams during multi-minute local LLM inference.
+        """
+        return ": keepalive\n\n"
+
+    @classmethod
+    def streaming_response(cls, request, sync_gen_fn, async_gen_fn=None):
+        """
+        Creates a `StreamingHttpResponse` that flushes SSE frames immediately under BOTH
+        Granian ASGI (`ASGIRequest`) and standard WSGI (`WSGIRequest` / test clients).
+
+        Why this is required:
+        In Django 6.x, passing a synchronous `def` generator to `StreamingHttpResponse`
+        under ASGI triggers `await sync_to_async(list)(streaming_content)`, which buffers
+        every frame in memory until the generator exits. Under `ASGIRequest`, we use
+        `async_gen_fn()` directly (zero-thread async `psycopg` LISTEN) or advance `sync_gen_fn()`
+        chunk-by-chunk via `sync_to_async(next)` so frames flush immediately over the wire.
+        """
+        from asgiref.sync import sync_to_async
+        from django.core.handlers.asgi import ASGIRequest
+        from django.http import StreamingHttpResponse
+
+        if isinstance(request, ASGIRequest):
+            if async_gen_fn is not None:
+                stream = async_gen_fn()
+            else:
+                sentinel = object()
+
+                async def _chunked_async_wrapper():
+                    it = iter(sync_gen_fn())
+                    next_chunk = sync_to_async(next, thread_sensitive=False)
+                    try:
+                        while True:
+                            item = await next_chunk(it, sentinel)
+                            if item is sentinel:
+                                break
+                            yield item
+                    finally:
+                        close_fn = getattr(it, "close", None)
+                        if callable(close_fn):
+                            await sync_to_async(close_fn, thread_sensitive=False)()
+
+                stream = _chunked_async_wrapper()
+        else:
+            stream = sync_gen_fn()
+
+        response = StreamingHttpResponse(stream, content_type="text/event-stream")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        return response

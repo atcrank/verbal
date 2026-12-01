@@ -698,10 +698,7 @@ def stream_benchmark_run(request, run_id: int):
             logger.info(f"Client disconnected from benchmark stream for Run {run_id}; halting.")
             return
 
-    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    return DatastarSSE.streaming_response(request, event_stream)
 
 
 @require_GET
@@ -885,10 +882,7 @@ def stream_investigation_matrix(request, investigation_id: int):
             logger.info(f"Client disconnected from matrix stream for Investigation {investigation_id}; halting.")
             return
 
-    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    return DatastarSSE.streaming_response(request, event_stream)
 
 
 @require_GET

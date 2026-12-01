@@ -25,6 +25,37 @@ def get_wiki_root() -> Path:
     return Path(settings.BASE_DIR) / 'workspaces' / 'grips_okf'
 
 
+def _run_wiki_git(
+    args: list[str],
+    *,
+    check: bool = False,
+    env: dict[str, str] | None = None,
+    require_repo: bool = True,
+) -> subprocess.CompletedProcess[str] | None:
+    """
+    Safely runs a Git command inside workspaces/grips_okf without writing to disk
+    or raising FileNotFoundError when the workspace or .git repository does not
+    exist yet (e.g. fresh Restricted-mode deployments or symlinked workspaces).
+    """
+    wiki_root = get_wiki_root().resolve()
+    if not wiki_root.is_dir():
+        return None
+    if require_repo and not (wiki_root / '.git').exists():
+        return None
+    try:
+        return subprocess.run(
+            ['git', '-c', f'safe.directory={wiki_root}', *args],
+            cwd=str(wiki_root),
+            capture_output=True,
+            text=True,
+            check=check,
+            env=env,
+        )
+    except OSError as exc:
+        logger.warning("Git invocation unavailable in %s: %s", wiki_root, exc)
+        return None
+
+
 def assert_safe_path(rel_path: str) -> Path:
     """
     Ensures rel_path resolves strictly within workspaces/grips_okf.
@@ -58,27 +89,28 @@ def resolve_wiki_rel_path(path: str) -> str:
       - Path without ext: 'concepts/oceanography/derived/deep-sea-mining'
       - Slug: 'deep-sea-mining' or 'concepts/deep-sea-mining'
     """
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
     clean = path.strip().lstrip('/')
     if not clean:
         return ""
 
-    # 1. Exact file match
-    candidate = wiki_root / clean
-    if candidate.is_file():
-        return str(candidate.relative_to(wiki_root))
+    if wiki_root.is_dir():
+        # 1. Exact file match
+        candidate = wiki_root / clean
+        if candidate.is_file():
+            return str(candidate.relative_to(wiki_root))
 
-    # 2. Append .md
-    if not clean.endswith('.md'):
-        candidate_md = wiki_root / f"{clean}.md"
-        if candidate_md.is_file():
-            return str(candidate_md.relative_to(wiki_root))
+        # 2. Append .md
+        if not clean.endswith('.md'):
+            candidate_md = wiki_root / f"{clean}.md"
+            if candidate_md.is_file():
+                return str(candidate_md.relative_to(wiki_root))
 
-    # 3. Search by slug / stem
-    target_slug = Path(clean).stem
-    for p in wiki_root.rglob(f"{target_slug}.md"):
-        if p.is_file():
-            return str(p.relative_to(wiki_root))
+        # 3. Search by slug / stem
+        target_slug = Path(clean).stem
+        for p in wiki_root.rglob(f"{target_slug}.md"):
+            if p.is_file():
+                return str(p.relative_to(wiki_root))
 
     # Fallback to the requested path
     if not clean.endswith('.md'):
@@ -174,10 +206,71 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
     Enriches documents and references with full document status and Grobid citation data.
     """
     file_path = assert_safe_path(rel_path)
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
 
     if not file_path.is_file():
         raw_title = Path(rel_path).stem
+        try:
+            from grips.models import ConceptNode, KnowledgeEdge
+            db_node = ConceptNode.objects.select_related('domain', 'source_chunk').filter(slug=raw_title).first()
+        except Exception:
+            db_node = None
+
+        if db_node is not None:
+            domain_name = db_node.domain.name if db_node.domain else None
+            frontmatter: dict[str, Any] = {
+                'type': 'concept',
+                'title': db_node.title,
+                'domain': domain_name,
+                'slug': db_node.slug,
+            }
+            if db_node.focus_hint:
+                frontmatter['focus_hint'] = db_node.focus_hint
+            if db_node.structured_claims:
+                frontmatter['claims'] = db_node.structured_claims
+
+            body_parts = [f"# {db_node.title}"]
+            if db_node.narrative_content:
+                body_parts.append(db_node.narrative_content)
+
+            edges = list(KnowledgeEdge.objects.filter(source=db_node).select_related('target'))
+            if edges or db_node.source_chunk:
+                link_lines = ["## Graph Links", ""]
+                if db_node.source_chunk and isinstance(db_node.source_chunk.metadata, dict):
+                    fn_meta = db_node.source_chunk.metadata.get('filename')
+                    if fn_meta:
+                        link_lines.append(f"- **Derived From:** {fn_meta}")
+                for edge in edges:
+                    suffix = f" ({edge.justification})" if edge.justification else ""
+                    link_lines.append(f"- **{edge.relationship_type}:** [[{edge.target.slug}]]{suffix}")
+                body_parts.append("\n".join(link_lines))
+
+            synthesized_body = "\n\n".join(body_parts)
+            synthesized_md = format_frontmatter_and_body(frontmatter, synthesized_body)
+            clean_t = clean_human_title(db_node.title, db_node.slug)
+            return {
+                'exists': True,
+                'rel_path': rel_path,
+                'slug': db_node.slug,
+                'title': db_node.title,
+                'clean_title': clean_t,
+                'frontmatter': frontmatter,
+                'markdown': synthesized_md,
+                'body': synthesized_body,
+                'commit_sha': None,
+                'last_modified': None,
+                'backlinks': get_backlinks_for_slug(db_node.slug),
+                'is_reference': False,
+                'is_full_document': False,
+                'document_id': None,
+                'pdf_url': None,
+                'authors': None,
+                'year': None,
+                'doi': None,
+                'incoming_citations': [],
+                'outgoing_citations': [],
+            }
+
         return {
             'exists': False,
             'rel_path': rel_path,
@@ -218,14 +311,8 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
     last_modified = None
     try:
         git_rel = str(file_path.relative_to(wiki_root))
-        res = subprocess.run(
-            ['git', 'log', '-n', '1', '--format=%h|%ad', '--date=iso', '--', git_rel],
-            cwd=str(wiki_root),
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        if res.stdout.strip():
+        res = _run_wiki_git(['log', '-n', '1', '--format=%h|%ad', '--date=iso', '--', git_rel])
+        if res and res.stdout.strip():
             parts = res.stdout.strip().split('|', 1)
             commit_sha = parts[0]
             if len(parts) > 1:
@@ -370,8 +457,15 @@ def save_and_commit_page(
     performs a 3-way merge using git merge-file.
     """
     file_path = assert_safe_path(rel_path)
-    wiki_root = get_wiki_root()
-    os.makedirs(file_path.parent, exist_ok=True)
+    wiki_root = get_wiki_root().resolve()
+    try:
+        os.makedirs(file_path.parent, exist_ok=True)
+    except OSError as exc:
+        logger.error("Cannot create wiki directory %s: %s", file_path.parent, exc)
+        return {
+            'success': False,
+            'error': f"Wiki workspace is not writable in the current deployment mode: {exc}",
+        }
     git_rel = str(file_path.relative_to(wiki_root))
 
     conflict_detected = False
@@ -380,24 +474,12 @@ def save_and_commit_page(
     with _git_lock:
         # Check concurrency / 3-way merge if file already existed and base_sha was supplied
         if file_path.exists() and base_sha:
-            curr_sha_res = subprocess.run(
-                ['git', 'log', '-n', '1', '--format=%h', '--', git_rel],
-                cwd=str(wiki_root),
-                capture_output=True,
-                text=True,
-                check=False
-            )
-            curr_sha = curr_sha_res.stdout.strip()
+            curr_sha_res = _run_wiki_git(['log', '-n', '1', '--format=%h', '--', git_rel])
+            curr_sha = curr_sha_res.stdout.strip() if curr_sha_res else ""
             if curr_sha and base_sha != curr_sha:
                 # Concurrent edit detected! Extract base version for 3-way merge
-                base_content_res = subprocess.run(
-                    ['git', 'show', f"{base_sha}:{git_rel}"],
-                    cwd=str(wiki_root),
-                    capture_output=True,
-                    text=True,
-                    check=False
-                )
-                if base_content_res.returncode == 0:
+                base_content_res = _run_wiki_git(['show', f"{base_sha}:{git_rel}"])
+                if base_content_res and base_content_res.returncode == 0:
                     base_text = base_content_res.stdout
                     with open(file_path, 'r', encoding='utf-8') as f:
                         curr_head_text = f.read()
@@ -428,10 +510,17 @@ def save_and_commit_page(
                                 os.remove(p)
 
         # Write file
-        with open(file_path, 'w', encoding='utf-8') as f:
-            f.write(merged_content)
+        try:
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(merged_content)
+        except OSError as exc:
+            logger.error("Cannot write wiki file %s: %s", file_path, exc)
+            return {
+                'success': False,
+                'error': f"Wiki workspace is not writable in the current deployment mode: {exc}",
+            }
 
-        # Git commit
+        # Git commit (lazily initializing workspaces/grips_okf/.git if absent)
         if not message:
             stem = file_path.stem
             message = f"Update wiki page '{stem}'"
@@ -442,25 +531,15 @@ def save_and_commit_page(
         commit_env['GIT_COMMITTER_NAME'] = author_name
         commit_env['GIT_COMMITTER_EMAIL'] = author_email
 
-        subprocess.run(['git', 'add', git_rel], cwd=str(wiki_root), check=True, capture_output=True)
-        commit_res = subprocess.run(
-            ['git', 'commit', '-m', message],
-            cwd=str(wiki_root),
-            capture_output=True,
-            text=True,
-            env=commit_env,
-            check=False
-        )
+        if not (wiki_root / '.git').exists():
+            _run_wiki_git(['init'], require_repo=False)
+
+        _run_wiki_git(['add', git_rel], check=False)
+        _run_wiki_git(['commit', '-m', message], env=commit_env, check=False)
 
         # Retrieve new commit sha
-        sha_res = subprocess.run(
-            ['git', 'rev-parse', '--short', 'HEAD'],
-            cwd=str(wiki_root),
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        new_sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
+        sha_res = _run_wiki_git(['rev-parse', '--short', 'HEAD'])
+        new_sha = sha_res.stdout.strip() if sha_res and sha_res.returncode == 0 else None
 
     # Sync to database outside git lock
     db_sync_result = sync_markdown_to_database(git_rel, merged_content)
@@ -568,19 +647,15 @@ def sync_markdown_to_database(rel_path: str, content: str) -> dict[str, Any]:
 def get_page_history(rel_path: str, limit: int = 20) -> list[dict[str, str]]:
     """Returns the git commit log for a specific wiki file."""
     file_path = assert_safe_path(rel_path)
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
     git_rel = str(file_path.relative_to(wiki_root))
 
     if not file_path.exists():
         return []
 
-    res = subprocess.run(
-        ['git', 'log', f'-n{limit}', '--format=%h|%an|%ad|%s', '--date=short', '--', git_rel],
-        cwd=str(wiki_root),
-        capture_output=True,
-        text=True,
-        check=False
-    )
+    res = _run_wiki_git(['log', f'-n{limit}', '--format=%h|%an|%ad|%s', '--date=short', '--', git_rel])
+    if not res:
+        return []
     history = []
     for line in res.stdout.strip().splitlines():
         if line.strip():
@@ -598,18 +673,12 @@ def get_page_history(rel_path: str, limit: int = 20) -> list[dict[str, str]]:
 def get_page_diff(rel_path: str, commit_a: str, commit_b: str | None = None) -> str:
     """Returns the unified git diff for a wiki file."""
     file_path = assert_safe_path(rel_path)
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
     git_rel = str(file_path.relative_to(wiki_root))
 
     diff_range = f"{commit_a}..{commit_b}" if commit_b else f"{commit_a}^..{commit_a}"
-    res = subprocess.run(
-        ['git', 'diff', diff_range, '--', git_rel],
-        cwd=str(wiki_root),
-        capture_output=True,
-        text=True,
-        check=False
-    )
-    return res.stdout
+    res = _run_wiki_git(['diff', diff_range, '--', git_rel])
+    return res.stdout if res else ""
 
 
 def get_wiki_reflog(limit: int = 50) -> list[dict[str, Any]]:
@@ -617,14 +686,9 @@ def get_wiki_reflog(limit: int = 50) -> list[dict[str, Any]]:
     Returns the workspace activity log showing commit hash, author, date,
     commit message, and the list of affected files with change status.
     """
-    wiki_root = get_wiki_root()
-    res = subprocess.run(
-        ['git', 'log', f'-n{limit}', '--name-status', '--format=COMMIT:%h|%an|%ad|%s', '--date=short'],
-        cwd=str(wiki_root),
-        capture_output=True,
-        text=True,
-        check=False
-    )
+    res = _run_wiki_git(['log', f'-n{limit}', '--name-status', '--format=COMMIT:%h|%an|%ad|%s', '--date=short'])
+    if not res:
+        return []
 
     commits = []
     current_commit = None
@@ -662,53 +726,83 @@ def search_wiki_links(query: str, limit: int = 15) -> list[dict[str, Any]]:
     """
     Searches available concepts, references, and documents for autocompletion.
     """
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
     q = query.lower().strip()
     results = []
+    seen_slugs: set[str] = set()
 
-    for path in wiki_root.rglob('*.md'):
-        if not path.is_file():
-            continue
-        slug = path.stem
-        rel = str(path.relative_to(wiki_root))
+    if wiki_root.is_dir():
+        for path in wiki_root.rglob('*.md'):
+            if not path.is_file():
+                continue
+            slug = path.stem
+            seen_slugs.add(slug)
+            rel = str(path.relative_to(wiki_root))
 
-        # Check slug and path match
-        score = 0
-        if slug.lower().startswith(q):
-            score = 4
-        elif q in slug.lower():
-            score = 3
-        elif q in rel.lower():
-            score = 1
+            # Check slug and path match
+            score = 0
+            if slug.lower().startswith(q):
+                score = 4
+            elif q in slug.lower():
+                score = 3
+            elif q in rel.lower():
+                score = 1
 
-        # Fast read title from frontmatter or first lines
-        try:
-            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-                header = "".join([f.readline() for _ in range(12)])
-            title_m = re.search(r'title:\s*[\'"]?([^\'"\n]+)[\'"]?', header)
-            raw_title = title_m.group(1) if title_m else slug
-            title = clean_human_title(raw_title, slug)
+            # Fast read title from frontmatter or first lines
+            try:
+                with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                    header = "".join([f.readline() for _ in range(12)])
+                title_m = re.search(r'title:\s*[\'"]?([^\'"\n]+)[\'"]?', header)
+                raw_title = title_m.group(1) if title_m else slug
+                title = clean_human_title(raw_title, slug)
+                if title.lower().startswith(q):
+                    score = max(score, 5)
+                elif q in title.lower():
+                    score = max(score, 2)
+            except Exception:
+                title = clean_human_title(slug, slug)
+
+            if score > 0 or not q:
+                doc_type = 'concept'
+                if rel.startswith('references'):
+                    doc_type = 'reference'
+                elif rel.startswith('documents'):
+                    doc_type = 'document'
+
+                results.append({
+                    'slug': slug,
+                    'title': title,
+                    'type': doc_type,
+                    'rel_path': rel,
+                    'score': score
+                })
+
+    try:
+        from grips.models import ConceptNode
+        for node in ConceptNode.objects.select_related('domain').all():
+            if node.slug in seen_slugs:
+                continue
+            title = clean_human_title(node.title, node.slug)
+            score = 0
             if title.lower().startswith(q):
-                score = max(score, 5)
+                score = 5
+            elif node.slug.lower().startswith(q):
+                score = 4
+            elif q in node.slug.lower():
+                score = 3
             elif q in title.lower():
-                score = max(score, 2)
-        except Exception:
-            title = clean_human_title(slug, slug)
-
-        if score > 0 or not q:
-            doc_type = 'concept'
-            if rel.startswith('references'):
-                doc_type = 'reference'
-            elif rel.startswith('documents'):
-                doc_type = 'document'
-
-            results.append({
-                'slug': slug,
-                'title': title,
-                'type': doc_type,
-                'rel_path': rel,
-                'score': score
-            })
+                score = 2
+            if score > 0 or not q:
+                safe_domain = re.sub(r'[^a-zA-Z0-9]', '-', (node.domain.name if node.domain else 'general').lower())
+                results.append({
+                    'slug': node.slug,
+                    'title': title,
+                    'type': 'concept',
+                    'rel_path': f"concepts/{safe_domain}/abstract/{node.slug}.md",
+                    'score': score,
+                })
+    except Exception as exc:
+        logger.debug("Database fallback in search_wiki_links skipped: %s", exc)
 
     # Sort results by score descending, then title ascending
     results.sort(key=lambda x: (-x['score'], x['title']))
@@ -720,7 +814,9 @@ def get_backlinks_for_slug(slug: str) -> list[dict[str, str]]:
     Finds all Markdown files that contain [[slug]].
     Extracts an excerpt of the context around the link.
     """
-    wiki_root = get_wiki_root()
+    wiki_root = get_wiki_root().resolve()
+    if not wiki_root.is_dir():
+        return []
     backlinks = []
     target_pattern = re.compile(rf'\[\[{re.escape(slug)}(?:\|[^\]]+)?\]\]', re.IGNORECASE)
 

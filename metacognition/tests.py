@@ -4632,6 +4632,198 @@ class GripsActionToolsContractTests(TestCase):
         self.assertIn("Error - Node 999999 not found", res_not_found)
 
 
+class WS48SeedBlueprintFamilyAuditTests(TestCase):
+    """
+    WS48 Phase 2 tests verifying:
+    1. 'Grill me!' pauses on USER_INPUT_REQUIRED with the question as final_response when the user
+       has not stopped, and transitions to 'Synthesize Specification' when the user says "That's enough".
+    2. Canonical seed.py blueprints enforce explicit tool/sandbox execution criteria ('The Silent Pass'
+       guardrail), attach declared tools on The Architect and NM_Optimize_Reasoning, allow valid
+       negative findings in EvaluateCrossDomain, and present complete plans in StrategicPlan.
+    3. _make_eval_node injects Conversation.state_tree into evaluation context so queue/state-tree
+       evaluators can inspect pending tasks directly.
+    """
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.user = User.objects.create_user(username="ws48_meta_user", password="password123")
+
+    def test_grill_me_is_single_step_loop_presenting_question_on_pause_and_concluding_on_stop(self):
+        from unittest.mock import MagicMock, patch
+        from metacognition.models import CognitiveBlueprint
+        from metacognition.seed import seed_all
+        from metacognition.tasks import run_blueprint
+
+        seed_all()
+        bp = CognitiveBlueprint.objects.get(name="Grill me!")
+        self.assertEqual(bp.steps.count(), 1, "Grill me! must remain a single-step conversational loop")
+        start_step = bp.steps.get(is_start_node=True)
+        self.assertEqual(start_step.name, "Grill User")
+        self.assertIsNone(start_step.on_success_step)
+        self.assertEqual(start_step.on_failure_step_id, start_step.id)
+        self.assertIn("passed=False", start_step.evaluation_criteria)
+        self.assertIn("passed=True", start_step.evaluation_criteria)
+
+        # Turn 1: User starts interview -> Grill User asks question -> Evaluator returns passed=False ->
+        # Graph pauses (USER_INPUT_REQUIRED) and presents this turn's question directly without failure banner!
+        eval_pause = MagicMock(passed=False, reasoning="User just stated initial problem; awaiting answer to question.")
+        eval_stop = MagicMock(passed=True, reasoning="User explicitly said That's enough.")
+
+        with patch("llm_api.apps.service_registry.ai_service.generate_response2") as mock_gen, \
+             patch("llm_api.apps.service_registry.ai_service.clean_response", side_effect=lambda x: x), \
+             patch("llm_api.apps.service_registry.ai_service.generate_outline") as mock_outline:
+            mock_gen.return_value = ["Great context. Question 1: Which market actors and shock scenarios matter most?"]
+            mock_outline.return_value = eval_pause
+
+            turn1_res = run_blueprint(
+                blueprint_id=bp.id,
+                user_prompt="I want to model a regional energy grid.",
+                user_id=self.user.id,
+            )
+
+        self.assertEqual(turn1_res["route_to"], "USER_INPUT_REQUIRED")
+        self.assertEqual(
+            turn1_res["final_response"],
+            "Great context. Question 1: Which market actors and shock scenarios matter most?",
+        )
+        self.assertNotIn("Evaluation Notice", turn1_res["final_response"])
+
+        # Turn 2: User says "That's enough" -> single Grill User step summarizes elicited requirements ->
+        # Evaluator returns passed=True -> concludes cleanly in 1 step!
+        cid = turn1_res["conversation_id"]
+        with patch(
+            "llm_api.apps.service_registry.ai_service.generate_response2",
+            return_value=["## Elicited Energy Grid Summary\n- **Actors**: Generators, grid operator, consumers."],
+        ), \
+             patch("llm_api.apps.service_registry.ai_service.clean_response", side_effect=lambda x: x), \
+             patch("llm_api.apps.service_registry.ai_service.generate_outline", return_value=eval_stop):
+            turn2_res = run_blueprint(
+                blueprint_id=bp.id,
+                user_prompt="That's enough",
+                conversation_id=cid,
+                user_id=self.user.id,
+            )
+
+        self.assertEqual(turn2_res["route_to"], "SUCCESS")
+        self.assertIn("Elicited Energy Grid Summary", turn2_res["final_response"])
+
+    def test_seed_blueprints_enforce_tool_side_effects_attach_tools_and_avoid_evaluation_traps(self):
+        from metacognition.models import CognitiveBlueprint
+        from metacognition.seed import seed_all
+
+        seed_all()
+
+        # 1. The Architect must actually have its research and creation tools attached
+        arch = CognitiveBlueprint.objects.get(name="The Architect")
+        research_step = arch.steps.get(name="Research Existing Tools")
+        compose_step = arch.steps.get(name="Compose Solution")
+        self.assertTrue(research_step.available_tools.filter(name="list_available_tools").exists())
+        self.assertTrue(research_step.available_tools.filter(name="list_blueprints").exists())
+        self.assertTrue(compose_step.available_tools.filter(name="create_blueprint").exists())
+        self.assertTrue(compose_step.available_tools.filter(name="create_tool").exists())
+
+        # 2. NM_Optimize_Reasoning step 1 must have DB/state tools attached (not cleared!)
+        nm_opt = CognitiveBlueprint.objects.get(name="NM_Optimize_Reasoning")
+        nm_step1 = nm_opt.steps.get(name="Fetch Next Task & Context")
+        self.assertGreater(nm_step1.available_tools.count(), 0)
+
+        # 3. Reasoning with Code Sandbox & Escalation of Effort must gate final synthesis on sandbox execution
+        sandbox_bp = CognitiveBlueprint.objects.get(name="Reasoning with Code Sandbox")
+        synth_step = sandbox_bp.steps.get(name="Synthesis & Design Recommendation")
+        self.assertTrue(bool(synth_step.evaluation_criteria))
+        self.assertIsNotNone(synth_step.on_failure_step)
+
+        esc_bp = CognitiveBlueprint.objects.get(name="Escalation of Effort")
+        val_step = esc_bp.steps.get(name="Validation and Formulation")
+        self.assertTrue(bool(val_step.evaluation_criteria))
+        self.assertIsNotNone(val_step.on_failure_step)
+
+        # 4. Propose Blueprint, LintGripsEdge, LintGripsNode, EvaluateConceptNeighbors, EvaluateCrossDomain, Grips Stub Filler
+        propose_bp = CognitiveBlueprint.objects.get(name="Propose Blueprint")
+        self.assertIn("create_blueprint", propose_bp.steps.get(name="Validate Blueprint Integrity").evaluation_criteria)
+
+        edge_bp = CognitiveBlueprint.objects.get(name="LintGripsEdge")
+        self.assertTrue(edge_bp.is_autonomous)
+        self.assertIn("update_edge_justification", edge_bp.steps.get(name="Verify Justification Quality").evaluation_criteria)
+
+        node_bp = CognitiveBlueprint.objects.get(name="LintGripsNode")
+        self.assertTrue(node_bp.is_autonomous)
+        self.assertIn("passed=", node_bp.steps.get(name="Evaluate Node").evaluation_criteria)
+        self.assertIn("update_node_narrative", node_bp.steps.get(name="Rewrite Node").evaluation_criteria)
+
+        neigh_bp = CognitiveBlueprint.objects.get(name="EvaluateConceptNeighbors")
+        self.assertTrue(neigh_bp.is_autonomous)
+        self.assertIn("evaluate_relationship_tool", neigh_bp.steps.get(name="Verify Evaluation Quality").evaluation_criteria)
+
+        cross_bp = CognitiveBlueprint.objects.get(name="EvaluateCrossDomain")
+        self.assertTrue(cross_bp.is_autonomous)
+        cross_crit = cross_bp.steps.get(name="Verify Structural Analogy").evaluation_criteria
+        self.assertIn("evaluate_cross_domain_tool", cross_crit)
+        self.assertIn("is_related", cross_crit)
+
+        stub_bp = CognitiveBlueprint.objects.get(name="Grips Stub Filler")
+        self.assertTrue(bool(stub_bp.steps.get(name="Fill Stub").evaluation_criteria))
+
+        # 5. StrategicPlan terminal step must instruct presenting the complete plan, not only a critique
+        strat_bp = CognitiveBlueprint.objects.get(name="StrategicPlan")
+        strat_terminal = strat_bp.steps.filter(is_start_node=False).first()
+        self.assertIn("present", strat_terminal.system_prompt.lower())
+
+    def test_eval_node_receives_focal_state_tree_for_queue_evaluators(self):
+        from unittest.mock import MagicMock, patch
+        from llm_api.models import Conversation
+        from metacognition.compiler import compile_graph_from_blueprint
+        from metacognition.models import CognitiveBlueprint, ReasoningStep
+
+        conv = Conversation.objects.create(
+            user=self.user,
+            title="State Tree Eval Test",
+            state_tree={
+                "macro_objective": "Process optimization queue",
+                "tasks": {"opt_step_7": {"status": "PENDING", "description": "Optimize step 7"}},
+            },
+        )
+        bp = CognitiveBlueprint.objects.create(name="QueueEvalBP", is_autonomous=True)
+        ReasoningStep.objects.create(
+            blueprint=bp,
+            name="Check Queue",
+            is_start_node=True,
+            include_state_tree=True,
+            system_prompt="Inspect queue.",
+            evaluation_criteria="Output passed=False if pending tasks remain in the Conversation State Tree.",
+        )
+
+        captured_eval_msgs = []
+
+        def fake_outline(messages, **kwargs):
+            captured_eval_msgs.extend(messages)
+            return MagicMock(passed=True, reasoning="Checked state tree.")
+
+        graph = compile_graph_from_blueprint(bp)
+        with patch("llm_api.apps.service_registry.ai_service.generate_response2", return_value=["Queue checked."]), \
+             patch("llm_api.apps.service_registry.ai_service.clean_response", side_effect=lambda x: x), \
+             patch("llm_api.apps.service_registry.ai_service.generate_outline", side_effect=fake_outline):
+            graph.invoke(
+                {
+                    "working_memory": [],
+                    "state_tree": conv.state_tree,
+                    "conversation_id": str(conv.id),
+                    "user_id": self.user.id,
+                    "step_count": 0,
+                    "max_steps": 10,
+                    "retries_remaining": {},
+                    "internal_monologue": [],
+                    "scratch": {},
+                },
+                {"configurable": {"thread_id": "test-eval-st"}},
+            )
+
+        eval_system_text = "\n".join(m["content"] for m in captured_eval_msgs)
+        self.assertIn("opt_step_7", eval_system_text)
+
+
+
 
 
 

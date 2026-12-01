@@ -349,7 +349,10 @@ def seed_tools(ToolDefinition):
     # Purge deprecated TASK_COMPLETE from database if lingering from earlier seeds
     ToolDefinition.objects.filter(name="TASK_COMPLETE").delete()
 
-def seed_architect(CognitiveBlueprint, ReasoningStep):
+def seed_architect(CognitiveBlueprint, ReasoningStep, ToolDefinition=None):
+    if ToolDefinition is None:
+        ToolDefinition = apps.get_model('metacognition', 'ToolDefinition')
+
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="The Architect",
         defaults={'description': "Meta-agent blueprint capable of self-composing tools and blueprints.", 'is_canonical': True, 'category': 'SYSTEM'}
@@ -367,19 +370,39 @@ def seed_architect(CognitiveBlueprint, ReasoningStep):
     step2 = ReasoningStep.objects.create(
         blueprint=bp,
         name="Research Existing Tools",
-        system_prompt="List all available tools and blueprints to see what you can reuse.",
+        system_prompt="Use `list_available_tools` and `list_blueprints` (and `review_benchmark_results` if relevant) to inspect existing capabilities you can reuse. When finished inspecting, output an empty `tool_calls: []` list.",
     )
 
     step3 = ReasoningStep.objects.create(
         blueprint=bp,
         name="Compose Solution",
-        system_prompt="Based on your research, compose the solution. If a new blueprint is needed, format your output to trigger 'create_blueprint'. If a new tool is needed, use 'create_tool'.",
+        system_prompt=(
+            "Based on your research, compose and persist the requested solution using `create_blueprint` or `create_tool` "
+            "as needed, then present a clear summary of the created or recommended architecture."
+        ),
+        evaluation_criteria=(
+            "Pass only if any required `create_blueprint` or `create_tool` call executed without errors and the response "
+            "clearly summarizes the resulting architecture."
+        ),
+        max_retries=2,
     )
+
+    for tool_name in ("list_available_tools", "list_blueprints", "review_benchmark_results"):
+        t_obj = ToolDefinition.objects.filter(name=tool_name).first()
+        if t_obj:
+            step2.available_tools.add(t_obj)
+
+    for tool_name in ("create_blueprint", "create_tool"):
+        t_obj = ToolDefinition.objects.filter(name=tool_name).first()
+        if t_obj:
+            step3.available_tools.add(t_obj)
 
     step1.on_success_step = step2
     step1.save()
     step2.on_success_step = step3
     step2.save()
+    step3.on_failure_step = step2
+    step3.save()
 
 def seed_grips_stub_filler(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     bp, _ = CognitiveBlueprint.objects.update_or_create(
@@ -392,14 +415,22 @@ def seed_grips_stub_filler(CognitiveBlueprint, ReasoningStep, ToolDefinition):
         name="Fill Stub",
         is_start_node=True,
         is_canonical=True,
-        system_prompt="You are a research assistant filling in empty Grips ConceptNodes. The user prompt provides the ID. Query the database, research the topic if necessary, and use django_shell_script to save the narrative.",
+        system_prompt=(
+            "You are a research assistant filling in empty Grips ConceptNodes. The user prompt provides the ConceptNode ID. "
+            "Query the database via `read_django_models`, research supporting literature via `document_reader` if necessary, "
+            "and persist the expanded narrative using `write_django_model` or `django_shell_script`."
+        ),
+        evaluation_criteria=(
+            "Pass only if the target ConceptNode was queried and its narrative was persisted cleanly via "
+            "`write_django_model` or `django_shell_script` without tool execution errors."
+        ),
         max_retries=3,
         max_new_tokens=800,
     )
     step1.on_success_step = None
     step1.on_failure_step = step1
     step1.save()
-    for t in ["read_django_models", "django_shell_script", "document_reader"]:
+    for t in ["read_django_models", "write_django_model", "django_shell_script", "document_reader"]:
         tool, _ = ToolDefinition.objects.get_or_create(name=t)
         step1.available_tools.add(tool)
 
@@ -653,9 +684,12 @@ def seed_nm_optimize_reasoning(CognitiveBlueprint, ReasoningStep, ToolDefinition
         evaluation_criteria="Did the LLM output the PromptVariant?", max_retries=3, max_new_tokens=800
     )
     step4 = ReasoningStep.objects.create(
-        blueprint=bp, name="Check Queue & Loop", is_canonical=True,
+        blueprint=bp, name="Check Queue & Loop", is_canonical=True, include_state_tree=True,
         system_prompt="Goal: Determine if there are more reasoning optimization tasks in the queue.\nAction: Output analysis of the remaining queue.",
-        evaluation_criteria="Check the conversation state tree. Are there any pending reasoning tasks? If yes, fail (FAILURE) to force a loop. If all reasoning tasks are completed, pass (SUCCESS).",
+        evaluation_criteria=(
+            "Inspect the Conversation State Tree. Are there any remaining PENDING reasoning optimization tasks? "
+            "If pending tasks remain, output passed=False to continue looping. If all reasoning tasks are completed, output passed=True."
+        ),
         max_retries=3, max_new_tokens=600
     )
     
@@ -672,8 +706,13 @@ def seed_nm_optimize_reasoning(CognitiveBlueprint, ReasoningStep, ToolDefinition
     step4.on_failure_step = step1
     step4.save()
     
+    tool_update, _ = ToolDefinition.objects.get_or_create(name="update_conversation_state")
+    tool_discover, _ = ToolDefinition.objects.get_or_create(name="discover_django_models")
+    tool_read, _ = ToolDefinition.objects.get_or_create(name="read_django_models")
+    tool_fetch_log, _ = ToolDefinition.objects.get_or_create(name="fetch_log_details")
+
     step3.available_tools.clear()
-    step1.available_tools.clear()
+    step1.available_tools.add(tool_update, tool_discover, tool_read, tool_fetch_log)
     step2.available_tools.clear()
     step4.available_tools.clear()
 
@@ -707,9 +746,12 @@ def seed_nm_refine_rag_grips(CognitiveBlueprint, ReasoningStep, ToolDefinition, 
         evaluation_criteria="Did the LLM execute the modifications?", max_retries=3, max_new_tokens=800
     )
     step4 = ReasoningStep.objects.create(
-        blueprint=bp, name="Check Queue & Loop", is_canonical=True,
+        blueprint=bp, name="Check Queue & Loop", is_canonical=True, include_state_tree=True,
         system_prompt="Goal: Determine if there are more RAG/Grips tasks.\nAction: Output analysis of the remaining queue.",
-        evaluation_criteria="Check the conversation state tree. Are there any pending RAG/Grips tasks? If yes, fail (FAILURE) to force a loop. If all are completed, pass (SUCCESS).",
+        evaluation_criteria=(
+            "Inspect the Conversation State Tree. Are there any remaining PENDING RAG/Grips tasks? "
+            "If pending tasks remain, output passed=False to continue looping. If all are completed, output passed=True."
+        ),
         max_retries=3, max_new_tokens=600
     )
     
@@ -758,9 +800,12 @@ def seed_nm_formulate_benchmarks(CognitiveBlueprint, ReasoningStep, ToolDefiniti
         evaluation_criteria="Did the LLM save the benchmark?", max_retries=3, max_new_tokens=800
     )
     step4 = ReasoningStep.objects.create(
-        blueprint=bp, name="Check Queue & Loop", is_canonical=True,
+        blueprint=bp, name="Check Queue & Loop", is_canonical=True, include_state_tree=True,
         system_prompt="Goal: Determine if there are more benchmark tasks.\nAction: Output analysis of the remaining queue.",
-        evaluation_criteria="Check the conversation state tree. Are there any pending benchmark tasks? If yes, fail (FAILURE) to force a loop. If all are completed, pass (SUCCESS).",
+        evaluation_criteria=(
+            "Inspect the Conversation State Tree. Are there any remaining PENDING benchmark tasks? "
+            "If pending tasks remain, output passed=False to continue looping. If all are completed, output passed=True."
+        ),
         max_retries=3, max_new_tokens=600
     )
     
@@ -1038,22 +1083,45 @@ def seed_nightmanager(CognitiveBlueprint, ReasoningStep, ResponseSchema, ToolDef
 def seed_grill_me(CognitiveBlueprint, ReasoningStep):
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="Grill me!",
-        defaults={'description': "By asking pointed and insightful questions of the user, elicit all the details of the problem", 'is_canonical': True, 'category': 'REASONING'}
+        defaults={
+            'description': "By asking pointed and insightful questions of the user, elicit all the details of the problem",
+            'is_canonical': True,
+            'is_autonomous': False,
+            'category': 'REASONING',
+        }
     )
-    
+
     ReasoningStep.objects.filter(blueprint=bp).delete()
-    
+
     grill_step = ReasoningStep.objects.create(
         blueprint=bp,
         name="Grill User",
-        system_prompt="Consider the user's input in this conversation until now and ask the best new question that will elicit the most clarifying additional information. Consider the domain of the problem and aspects like processes, data, people, and organisations involved, adversarial thinking about risks of failure, cause and effect dependencies in the domain.  This question asking process will continue until the user says: \"That's enough\"",
+        system_prompt=(
+            "Consider the user's input in this conversation so far.\n"
+            "- Unless the user's latest message explicitly asks to stop questioning (e.g. \"That's enough\", \"stop\", "
+            "or \"summarize now\"), briefly note what has been clarified and ask ONE pointed, high-leverage new question "
+            "to elicit the most important missing detail (processes, data, actors, organisations, adversarial failure risks, "
+            "or cause-and-effect dependencies). Keep each turn focused rather than asking a long list of questions.\n"
+            "- When the user indicates \"That's enough\" (or an equivalent stopping phrase), conclude the interview by "
+            "summarizing the elicited problem details and requirements instead of asking another question."
+        ),
         is_start_node=True,
         is_canonical=True,
-        evaluation_criteria="Has the user indicated they want to stop, e.g. \"That's enough\" or an equivalent stopping phrase?  If yes, output an evaluation passing."
+        evaluation_criteria=(
+            "Inspect ONLY the latest USER message (do NOT output passed=True merely because the assistant asked a good question). "
+            "Did the USER explicitly indicate they want to stop questioning (e.g. \"That's enough\" or an equivalent stopping phrase)? "
+            "If the user has NOT asked to stop and the assistant is presenting a clarifying question for the user to answer, "
+            "you MUST output passed=False so the self-loop pauses (`USER_INPUT_REQUIRED`) and presents this turn's question "
+            "directly to the user. Output passed=True ONLY when the user's latest message explicitly ends the questioning."
+        ),
     )
-    
-    # Establish a self-loop so LangGraph pauses for user input on FAILURE
+
+    # Single-step conversational self-loop:
+    # - passed=False -> _intercept_failure sets USER_INPUT_REQUIRED, pausing the checkpoint and presenting
+    #   this step's question immediately to the user as an intermediate turn reply.
+    # - passed=True -> concludes the loop cleanly once the user says "That's enough".
     grill_step.on_failure_step = grill_step
+    grill_step.on_success_step = None
     grill_step.save()
 
 def seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition):
@@ -1113,14 +1181,23 @@ def seed_reasoning_with_code_sandbox(CognitiveBlueprint, ReasoningStep, ToolDefi
         blueprint=bp,
         name="Synthesis & Design Recommendation",
         system_prompt=(
-            "Review the sandbox calculation outputs. Synthesize a structured response for the researcher. "
-            "Include: 1) Analytical formulation, 2) Key data points and trade-off table from the sandbox output, "
-            "and 3) Practical recommendations for the experiment design factor levels."
+            "Review the sandbox calculation outputs. Verify that `python_sandbox` executed without errors and produced "
+            "concrete numerical values. If verified, synthesize a structured response for the researcher including: "
+            "1) Analytical formulation, 2) Key data points and trade-off table strictly matching the sandbox stdout, "
+            "and 3) Practical recommendations for experiment design factor levels. If the sandbox failed or was skipped, "
+            "critique what must be computed so the previous step can re-run."
         ),
+        evaluation_criteria=(
+            "Pass only if `python_sandbox` executed cleanly (RC=0) with concrete printed results and the synthesized "
+            "response accurately reflects those observed values."
+        ),
+        max_retries=2,
         max_new_tokens=1500,
     )
     step1.on_success_step = step2
     step1.save()
+    step2.on_failure_step = step1
+    step2.save()
 
 def seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     bp, _ = CognitiveBlueprint.objects.update_or_create(
@@ -1144,7 +1221,7 @@ def seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition)
     step2 = ReasoningStep.objects.create(
         blueprint=bp,
         name="Execution",
-        system_prompt="Review the sandbox execution output from your previous introspection step. Now, write the final Python script to solve the user's original request.",
+        system_prompt="Review the sandbox execution output from your previous introspection step. Now, write and run the final Python script via `python_sandbox` to solve the user's original request.",
     )
     if python_sandbox_tool:
         step2.available_tools.add(python_sandbox_tool)
@@ -1152,13 +1229,24 @@ def seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition)
     step3 = ReasoningStep.objects.create(
         blueprint=bp,
         name="Validation and Formulation",
-        system_prompt="Review the sandbox execution output from your final script. Formulate a final, natural language response answering the user's original prompt. Do NOT just dump the script again. Summarize the results (e.g. Expected Utility, Final Table, etc) clearly.",
+        system_prompt=(
+            "Review the sandbox execution output from your final script. Confirm that the script executed without "
+            "unhandled exceptions and answered the prompt. Formulate a clear natural-language response summarizing "
+            "the verified results (e.g. Expected Utility, Final Table, discovered entities). Do NOT dump raw code."
+        ),
+        evaluation_criteria=(
+            "Pass only if `python_sandbox` executed cleanly without unhandled errors in the execution step and the "
+            "formulated response clearly answers the user's original prompt from those outputs."
+        ),
+        max_retries=2,
     )
 
     step1.on_success_step = step2
     step1.save()
     step2.on_success_step = step3
     step2.save()
+    step3.on_failure_step = step2
+    step3.save()
 
 def cleanup_legacy_corruptions(CognitiveBlueprint):
     """
@@ -1538,7 +1626,10 @@ def seed_strategic_plan(CognitiveBlueprint, ReasoningStep, ResponseSchema):
     step1 = ReasoningStep.objects.create(
         blueprint=bp_strat,
         name="Plan Strategy",
-        system_prompt="You are planning a strategy.",
+        system_prompt=(
+            "Formulate a structured strategic plan for the user's objective, specifying context assumptions, "
+            "ordered phases, prerequisites, concrete deliverables, and key risks."
+        ),
         is_start_node=True,
         output_schema=schema_plan
     )
@@ -1546,10 +1637,11 @@ def seed_strategic_plan(CognitiveBlueprint, ReasoningStep, ResponseSchema):
         blueprint=bp_strat,
         name="Critique Strategic Feasibility",
         system_prompt=(
-            "Critique the proposed strategic steps. Ensure every step has clear prerequisites, measurable deliverables, "
-            "and realistic assumptions. If the plan is unfeasible, overly vague, or missing critical contingencies, reject it."
+            "Evaluate the proposed strategic steps for clear prerequisites, measurable deliverables, realistic assumptions, "
+            "and critical contingencies. If the plan is unfeasible or vague, explain the deficiencies clearly so it can be "
+            "re-planned. If the plan is sound, present the complete, refined strategic plan clearly in Markdown for the user."
         ),
-        evaluation_criteria="Pass only if the strategic plan is actionable, coherent, and rigorously structured.",
+        evaluation_criteria="Pass only if the strategic plan is actionable, coherent, rigorously structured, and presented in full.",
         max_retries=2
     )
     step1.on_success_step = step2
@@ -1579,10 +1671,14 @@ def seed_propose_blueprint(CognitiveBlueprint, ReasoningStep, ToolDefinition):
         blueprint=bp,
         name="Validate Blueprint Integrity",
         system_prompt=(
-            "Inspect the newly proposed blueprint specification. Verify that the blueprint has defined start nodes, "
-            "valid tool assignments, and coherent routing logic. If the definition is incomplete or invalid, loop back."
+            "Inspect the preceding turn and confirm that `create_blueprint` executed without errors and persisted the new "
+            "blueprint. Verify defined start nodes, valid tool assignments, and coherent routing logic. If `create_blueprint` "
+            "was omitted or failed, reject immediately; otherwise summarize the saved blueprint's name, ID, and step topology."
         ),
-        evaluation_criteria="Pass only if the blueprint definition is complete, contains valid steps, and has proper terminal or routing logic.",
+        evaluation_criteria=(
+            "Pass only if `create_blueprint` executed cleanly without errors and persisted a complete blueprint definition "
+            "with valid steps and routing logic."
+        ),
         max_retries=2
     )
     step1.on_success_step = step2
@@ -1669,7 +1765,12 @@ def seed_lint_grips_edge(CognitiveBlueprint, ReasoningStep, ResponseSchema):
     
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="LintGripsEdge",
-        defaults={'description': "Metacognitive blueprint that rewrites KnowledgeEdge justifications to be human-readable, removing placeholder terms.", 'category': 'GRIPS'}
+        defaults={
+            'description': "Metacognitive blueprint that rewrites KnowledgeEdge justifications to be human-readable, removing placeholder terms.",
+            'is_canonical': True,
+            'is_autonomous': True,
+            'category': 'GRIPS',
+        }
     )
     
     ReasoningStep.objects.filter(blueprint=bp).delete()
@@ -1705,10 +1806,14 @@ def seed_lint_grips_edge(CognitiveBlueprint, ReasoningStep, ResponseSchema):
         blueprint=bp,
         name="Verify Justification Quality",
         system_prompt=(
-            "Evaluate the rewritten relationship justification. Confirm that all placeholder terms (e.g. 'Concept A', 'Concept B') "
-            "have been completely eliminated and replaced with specific, clear domain entities. If any placeholder or generic text remains, reject."
+            "Confirm that `update_edge_justification` executed successfully without errors and that all placeholder terms "
+            "(e.g. 'Concept A', 'Concept B') have been replaced with specific domain concept titles. Reject if the tool failed "
+            "or if any placeholder text remains."
         ),
-        evaluation_criteria="Pass only if the justification is clear and completely free of placeholders like Concept A/B.",
+        evaluation_criteria=(
+            "Pass only if `update_edge_justification` executed cleanly without errors and the saved justification is clear "
+            "and completely free of placeholders like Concept A/B."
+        ),
         max_retries=2
     )
     step1.on_success_step = step2
@@ -1722,7 +1827,12 @@ def seed_lint_grips_node(CognitiveBlueprint, ReasoningStep, ResponseSchema):
     
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="LintGripsNode",
-        defaults={'description': "Metacognitive blueprint that evaluates ConceptNodes against a style guide and rewrites them if invalid.", 'is_canonical': True, 'category': 'GRIPS'}
+        defaults={
+            'description': "Metacognitive blueprint that evaluates ConceptNodes against a style guide and rewrites them if invalid.",
+            'is_canonical': True,
+            'is_autonomous': True,
+            'category': 'GRIPS',
+        }
     )
     
     ReasoningStep.objects.filter(blueprint=bp).delete()
@@ -1772,13 +1882,17 @@ def seed_lint_grips_node(CognitiveBlueprint, ReasoningStep, ResponseSchema):
         system_prompt="You are a strict knowledge graph linter. Evaluate the provided ConceptNode narrative against the Domain Style Guide. Important: Contradictions should be treated as determinate negations (limitations, exceptions, or assumptions) or as relational edges, unless they are pure unresolvable nonsense. Do not flag valid Hegelian contradictions as errors. Output a NodeLintEvaluation.", 
         is_start_node=True, 
         output_schema=eval_schema,
-        evaluation_criteria="If is_valid is true, the node is fine (set is_valid=True). If the node is flawed, you must set is_valid=False so it can be fixed."
+        evaluation_criteria=(
+            "Inspect the JSON output's `is_valid` field: output passed=True if `is_valid` is true (node already satisfies "
+            "the style guide); output passed=False if `is_valid` is false so execution routes to Rewrite Node."
+        ),
     )
     
     step2 = ReasoningStep.objects.create(
         blueprint=bp,
         name="Rewrite Node",
         system_prompt="You are a meticulous editor. Review the existing ConceptNode narrative and apply the suggested fixes from the evaluation. Make sure to adhere to the Domain Style Guide and explicitly incorporate any exceptions or limitations. Once done, you MUST use the `update_node_narrative` tool to save your work.",
+        evaluation_criteria="Pass only if `update_node_narrative` executed cleanly without errors and saved the updated narrative.",
         max_retries=2
     )
     step2.available_tools.add(lint_tool)
@@ -1890,7 +2004,7 @@ def seed_evaluate_concept_neighbors(CognitiveBlueprint, ReasoningStep, ResponseS
     
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="EvaluateConceptNeighbors",
-        defaults={'description': "Evaluates two concepts for merge/edge/distinct relation.", 'is_canonical': True, 'category': 'GRIPS'}
+        defaults={'description': "Evaluates two concepts for merge/edge/distinct relation.", 'is_canonical': True, 'is_autonomous': True, 'category': 'GRIPS'}
     )
     
     ReasoningStep.objects.filter(blueprint=bp).delete()
@@ -1928,10 +2042,14 @@ def seed_evaluate_concept_neighbors(CognitiveBlueprint, ReasoningStep, ResponseS
         blueprint=bp,
         name="Verify Evaluation Quality",
         system_prompt=(
-            "Review the evaluation decision (MERGE, EDGE, or DISTINCT) and its justification. Confirm that the rationale "
-            "is substantiated by concrete semantic and structural attributes rather than vague assertions. If the rationale is insufficient, reject."
+            "Confirm that `evaluate_relationship_tool` executed without errors and review the recorded decision "
+            "(MERGE, EDGE, or DISTINCT) and justification. Ensure the rationale cites concrete semantic and structural "
+            "attributes rather than vague assertions; reject if the tool failed or the rationale is unsubstantiated."
         ),
-        evaluation_criteria="Pass only if the decision is clear, unambiguous, and supported by concrete factual rationale.",
+        evaluation_criteria=(
+            "Pass only if `evaluate_relationship_tool` executed cleanly without errors and the recorded decision is "
+            "supported by concrete factual rationale."
+        ),
         max_retries=2
     )
     step1.on_success_step = step2
@@ -1945,7 +2063,7 @@ def seed_evaluate_cross_domain(CognitiveBlueprint, ReasoningStep, ResponseSchema
     
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="EvaluateCrossDomain",
-        defaults={'description': "Evaluates concepts across domains for analogies.", 'is_canonical': True, 'category': 'GRIPS'}
+        defaults={'description': "Evaluates concepts across domains for analogies.", 'is_canonical': True, 'is_autonomous': True, 'category': 'GRIPS'}
     )
     
     ReasoningStep.objects.filter(blueprint=bp).delete()
@@ -1983,10 +2101,15 @@ def seed_evaluate_cross_domain(CognitiveBlueprint, ReasoningStep, ResponseSchema
         blueprint=bp,
         name="Verify Structural Analogy",
         system_prompt=(
-            "Critique the cross-domain analogy. Verify whether the conceptual isomorphism or functional correspondence is genuinely established. "
-            "If the connection is superficial, specious, or unsupported, reject."
+            "Confirm that `evaluate_cross_domain_tool` executed without errors and review its `is_related` decision. "
+            "If `is_related` is true, verify that genuine structural isomorphism or functional correspondence is established "
+            "(rejecting superficial analogies). If `is_related` is false, confirm that the absence of a structural analogy "
+            "is clearly explained."
         ),
-        evaluation_criteria="Pass only if the analogy is structurally sound and grounded in valid functional correspondence.",
+        evaluation_criteria=(
+            "Pass only if `evaluate_cross_domain_tool` executed cleanly without errors AND either (`is_related=true` is "
+            "grounded in genuine functional/structural correspondence, OR `is_related=false` is clearly justified)."
+        ),
         max_retries=2
     )
     step1.on_success_step = step2
