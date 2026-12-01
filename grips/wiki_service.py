@@ -200,6 +200,374 @@ def clean_human_title(raw_title: str | None = None, slug: str | None = None) -> 
     return text or 'Untitled Concept'
 
 
+REL_DISPLAY_META: dict[str, dict[str, str]] = {
+    'DEPENDS_ON': {'label': 'Depends On', 'verb': 'depends on', 'inverse_verb': 'is a prerequisite for'},
+    'INCLUDES': {'label': 'Includes', 'verb': 'comprises / includes', 'inverse_verb': 'is part of'},
+    'EXEMPLIFIES': {'label': 'Exemplifies', 'verb': 'is an example of', 'inverse_verb': 'is exemplified by'},
+    'RELATED_TO': {'label': 'Related / Boundary', 'verb': 'relates to', 'inverse_verb': 'relates to'},
+    'WIKILINK': {'label': 'Referenced In Text', 'verb': 'references', 'inverse_verb': 'is referenced by'},
+}
+
+_CAUTION_KEYWORDS = (
+    'incompatible', 'misapplied', 'contrasts', 'unlike', 'violat', 'fails',
+    'invalid', 'cannot', 'not valid', 'avoid', 'caution', 'excluded', 'alternative',
+)
+
+
+def _document_pdf_status(doc) -> tuple[str | None, bool]:
+    """Returns (pdf_url, exists_on_disk) verifying underlying storage availability."""
+    if not doc or not getattr(doc, 'file', None) or not doc.file.name:
+        return None, False
+    try:
+        exists = bool(doc.file.storage.exists(doc.file.name))
+    except Exception:
+        exists = False
+    if not exists:
+        return None, False
+    try:
+        return doc.file.url, True
+    except Exception:
+        return None, False
+
+
+def _parse_slug_role(slug: str) -> dict[str, Any]:
+    """Classifies a wiki slug as a chunk concept, document TOC root, reference, or domain concept."""
+    s = (slug or '').strip()
+    chunk_m = re.match(r'^doc-(?P<doc_id>\d+)-c(?P<chunk_idx>\d+)-', s, re.IGNORECASE)
+    if chunk_m:
+        c_idx = chunk_m.group('chunk_idx')
+        return {
+            'role': 'chunk_concept',
+            'doc_id': int(chunk_m.group('doc_id')),
+            'chunk_label': f"Section / Chunk c{c_idx}",
+            'short_badge': f"§ c{c_idx}",
+        }
+    doc_m = re.match(r'^doc-(?P<doc_id>\d+)(?:-|$)', s, re.IGNORECASE)
+    if doc_m:
+        return {
+            'role': 'document_root',
+            'doc_id': int(doc_m.group('doc_id')),
+            'chunk_label': None,
+            'short_badge': '📄 Doc Root',
+        }
+    ref_m = re.match(r'^ref-(?P<ref_id>\d+)(?:-|$)', s, re.IGNORECASE)
+    if ref_m:
+        return {
+            'role': 'reference',
+            'doc_id': None,
+            'ref_id': int(ref_m.group('ref_id')),
+            'chunk_label': None,
+            'short_badge': '📚 Reference',
+        }
+    return {
+        'role': 'domain_concept',
+        'doc_id': None,
+        'chunk_label': None,
+        'short_badge': '💡 Concept',
+    }
+
+
+def _strip_graph_links_section(body: str) -> str:
+    """Removes the raw '## Graph Links' tail from rendered body when structured connections are shown."""
+    if "## Graph Links" in body:
+        return body.split("## Graph Links", 1)[0].rstrip()
+    return body
+
+
+def build_concept_connections(
+    slug: str,
+    db_node,
+    backlinks: list[dict[str, str]],
+    markdown_text: str = "",
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Builds deduplicated Outgoing and Incoming connection lists combining PostgreSQL
+    KnowledgeEdges, Markdown Graph Links, and free-text [[wikilinks]], annotated
+    with chunk/role badges.
+    """
+    outgoing: list[dict[str, Any]] = []
+    incoming: list[dict[str, Any]] = []
+    seen_out: set[tuple[str, str]] = set()
+    seen_in: set[str] = set()
+
+    if db_node is not None:
+        try:
+            for edge in db_node.outgoing_edges.select_related('target', 'target__domain').all():
+                tgt = edge.target
+                key = (tgt.slug, edge.relationship_type)
+                seen_out.add(key)
+                role_info = _parse_slug_role(tgt.slug)
+                meta = REL_DISPLAY_META.get(edge.relationship_type, REL_DISPLAY_META['RELATED_TO'])
+                just = (edge.justification or '').strip()
+                outgoing.append({
+                    'slug': tgt.slug,
+                    'title': clean_human_title(tgt.title, tgt.slug),
+                    'domain': tgt.domain.name if tgt.domain else '',
+                    'relationship_type': edge.relationship_type,
+                    'rel_label': meta['label'],
+                    'justification': just,
+                    'short_badge': role_info['short_badge'],
+                    'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
+                })
+
+            for edge in db_node.incoming_edges.select_related('source', 'source__domain').all():
+                src = edge.source
+                seen_in.add(src.slug)
+                role_info = _parse_slug_role(src.slug)
+                meta = REL_DISPLAY_META.get(edge.relationship_type, REL_DISPLAY_META['RELATED_TO'])
+                just = (edge.justification or '').strip()
+                incoming.append({
+                    'slug': src.slug,
+                    'title': clean_human_title(src.title, src.slug),
+                    'domain': src.domain.name if src.domain else '',
+                    'relationship_type': edge.relationship_type,
+                    'rel_label': meta['label'],
+                    'justification': just,
+                    'short_badge': role_info['short_badge'],
+                    'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
+                })
+        except Exception as exc:
+            logger.debug("Edge lookup skipped in build_concept_connections for %s: %s", slug, exc)
+
+    # Parse any extra outgoing Graph Links / inline [[wikilinks]] from markdown not in DB edges
+    if markdown_text:
+        for match in GRAPH_EDGE_PATTERN.finditer(markdown_text):
+            rel_t = match.group('rel')
+            tgt_slug = match.group('target').strip()
+            just = (match.group('just') or '').strip()
+            if tgt_slug != slug and (tgt_slug, rel_t) not in seen_out:
+                seen_out.add((tgt_slug, rel_t))
+                role_info = _parse_slug_role(tgt_slug)
+                meta = REL_DISPLAY_META.get(rel_t, REL_DISPLAY_META['RELATED_TO'])
+                outgoing.append({
+                    'slug': tgt_slug,
+                    'title': clean_human_title(tgt_slug, tgt_slug),
+                    'domain': '',
+                    'relationship_type': rel_t,
+                    'rel_label': meta['label'],
+                    'justification': just,
+                    'short_badge': role_info['short_badge'],
+                    'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
+                })
+
+        already_linked_out = {item['slug'] for item in outgoing}
+        body_without_graph = _strip_graph_links_section(markdown_text)
+        for m in WIKILINK_PATTERN.finditer(body_without_graph):
+            tgt_slug = m.group(1).strip()
+            label = (m.group(2) or tgt_slug).strip()
+            if tgt_slug and tgt_slug != slug and tgt_slug not in already_linked_out:
+                already_linked_out.add(tgt_slug)
+                role_info = _parse_slug_role(tgt_slug)
+                outgoing.append({
+                    'slug': tgt_slug,
+                    'title': clean_human_title(label, tgt_slug),
+                    'domain': '',
+                    'relationship_type': 'WIKILINK',
+                    'rel_label': 'Inline Reference',
+                    'justification': '',
+                    'short_badge': role_info['short_badge'],
+                    'is_caution': False,
+                })
+
+    # Merge deduplicated backlinks not already covered by incoming KnowledgeEdges
+    for bl in backlinks:
+        bl_slug = bl.get('slug', '')
+        if not bl_slug or bl_slug in seen_in:
+            continue
+        seen_in.add(bl_slug)
+        role_info = _parse_slug_role(bl_slug)
+        incoming.append({
+            'slug': bl_slug,
+            'title': bl.get('title') or clean_human_title(bl_slug, bl_slug),
+            'domain': '',
+            'relationship_type': 'WIKILINK',
+            'rel_label': 'Referenced In Text',
+            'justification': bl.get('snippet', ''),
+            'short_badge': role_info['short_badge'],
+            'is_caution': False,
+        })
+
+    return {'outgoing': outgoing, 'incoming': incoming}
+
+
+def build_relational_statements(
+    clean_title: str,
+    frontmatter: dict[str, Any],
+    connections: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """
+    Synthesizes readable, human-oriented relational and boundary/caution statements
+    from structured_claims and KnowledgeEdges so readers see how the concept situates
+    and where it applies or breaks.
+    """
+    statements: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for item in connections.get('outgoing', []):
+        rel = item['relationship_type']
+        if rel == 'WIKILINK':
+            continue
+        just = item.get('justification', '')
+        meta = REL_DISPLAY_META.get(rel, REL_DISPLAY_META['RELATED_TO'])
+        is_caution = bool(item.get('is_caution'))
+        verb = 'boundary / contrast with' if (rel == 'RELATED_TO' and is_caution) else meta['verb']
+        dedup_key = (verb, item['slug'], just[:60])
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        statements.append({
+            'subject': clean_title,
+            'verb': verb,
+            'target_slug': item['slug'],
+            'target_title': item['title'],
+            'detail': just,
+            'is_caution': is_caution,
+        })
+
+    for item in connections.get('incoming', []):
+        rel = item['relationship_type']
+        if rel == 'WIKILINK':
+            continue
+        just = item.get('justification', '')
+        if just == 'Level 1 Extended TOC Extraction' and rel == 'INCLUDES':
+            verb = 'extracted as a component concept of'
+        else:
+            meta = REL_DISPLAY_META.get(rel, REL_DISPLAY_META['RELATED_TO'])
+            verb = meta['inverse_verb']
+        is_caution = bool(item.get('is_caution'))
+        dedup_key = (verb, item['slug'], just[:60])
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        statements.append({
+            'subject': clean_title,
+            'verb': verb,
+            'target_slug': item['slug'],
+            'target_title': item['title'],
+            'detail': '' if just == 'Level 1 Extended TOC Extraction' else just,
+            'is_caution': is_caution,
+        })
+
+    for claim in frontmatter.get('claims') or []:
+        if isinstance(claim, dict):
+            subj = str(claim.get('subject') or clean_title).strip()
+            pred = str(claim.get('predicate') or 'RELATED_TO').strip()
+            obj = str(claim.get('object') or '').strip()
+            if not obj:
+                continue
+            meta = REL_DISPLAY_META.get(pred.upper(), None)
+            verb = meta['verb'] if meta else pred.replace('_', ' ').lower()
+            is_caution = any(k in obj.lower() or k in verb.lower() for k in _CAUTION_KEYWORDS)
+            if pred.upper() == 'RELATED_TO' and is_caution:
+                verb = 'scope / caution:'
+            dedup_key = (verb, '', obj[:60])
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            statements.append({
+                'subject': subj,
+                'verb': verb,
+                'target_slug': None,
+                'target_title': obj,
+                'detail': '',
+                'is_caution': is_caution,
+            })
+
+    return statements
+
+
+def _enrich_concept_page_metadata(page_dict: dict[str, Any]) -> dict[str, Any]:
+    """Attaches DB ConceptNode metadata, compact Level-1 source_document info, connections, and relational statements."""
+    slug = page_dict.get('slug') or Path(page_dict.get('rel_path', '')).stem
+    role_info = _parse_slug_role(slug)
+    page_dict['role_info'] = role_info
+
+    db_node = None
+    try:
+        from grips.models import ConceptNode
+        db_node = (
+            ConceptNode.objects.select_related('domain', 'source_chunk')
+            .filter(slug__iexact=slug)
+            .first()
+        )
+    except Exception:
+        db_node = None
+
+    page_dict['concept_id'] = db_node.id if db_node else None
+    page_dict['issue_flags'] = list(db_node.issue_flags or []) if db_node else []
+    page_dict['is_grounded'] = bool(db_node and db_node.source_chunk_id)
+
+    # Resolve source_document for Level-1 chunk concepts (or concepts grounded on a Document chunk)
+    source_document = None
+    try:
+        from background_resources.models import Document
+        from grips.models import ConceptNode as CN
+
+        doc = None
+        if role_info['role'] == 'chunk_concept' and role_info.get('doc_id'):
+            doc = Document.objects.filter(id=role_info['doc_id']).first()
+        elif db_node and db_node.source_chunk:
+            doc = db_node.source_chunk.document
+        elif db_node:
+            parent_toc_edge = (
+                db_node.incoming_edges.filter(relationship_type='INCLUDES', source__slug__startswith='doc-')
+                .select_related('source')
+                .first()
+            )
+            if parent_toc_edge:
+                p_info = _parse_slug_role(parent_toc_edge.source.slug)
+                if p_info.get('doc_id'):
+                    doc = Document.objects.filter(id=p_info['doc_id']).first()
+
+        if doc is not None and role_info['role'] != 'document_root':
+            _, pdf_exists = _document_pdf_status(doc)
+            parent_toc = (
+                CN.objects.filter(slug__startswith=f"doc-{doc.id}-")
+                .exclude(slug__regex=rf"^doc-{doc.id}-c\d+-")
+                .first()
+            )
+            parent_wiki_slug = parent_toc.slug if parent_toc else f"doc-{doc.id}"
+            chunk_label = role_info.get('chunk_label')
+            if not chunk_label and db_node and db_node.source_chunk and isinstance(db_node.source_chunk.metadata, dict):
+                chunk_label = db_node.source_chunk.metadata.get('section') or db_node.source_chunk.metadata.get('section_title')
+            source_document = {
+                'doc_id': doc.id,
+                'title': clean_human_title(doc.title, parent_wiki_slug),
+                'wiki_slug': parent_wiki_slug,
+                'chunk_label': chunk_label,
+                'pdf_exists': pdf_exists,
+                'admin_url': f"/admin/background_resources/document/{doc.id}/change/",
+            }
+    except Exception as exc:
+        logger.debug("Source document enrichment skipped for %s: %s", slug, exc)
+
+    page_dict['source_document'] = source_document
+
+    if db_node and db_node.structured_claims and not page_dict['frontmatter'].get('claims'):
+        page_dict['frontmatter'] = {**page_dict['frontmatter'], 'claims': db_node.structured_claims}
+    if db_node and db_node.focus_hint and not page_dict['frontmatter'].get('focus_hint'):
+        page_dict['frontmatter'] = {**page_dict['frontmatter'], 'focus_hint': db_node.focus_hint}
+    if db_node and db_node.domain and not page_dict['frontmatter'].get('domain'):
+        page_dict['frontmatter'] = {**page_dict['frontmatter'], 'domain': db_node.domain.name}
+
+    connections = build_concept_connections(
+        slug=slug,
+        db_node=db_node,
+        backlinks=page_dict.get('backlinks', []),
+        markdown_text=page_dict.get('markdown', ''),
+    )
+    page_dict['connections'] = connections
+    page_dict['relational_statements'] = build_relational_statements(
+        clean_title=page_dict.get('clean_title') or page_dict.get('title') or slug,
+        frontmatter=page_dict.get('frontmatter', {}),
+        connections=connections,
+    )
+    if connections['outgoing'] or connections['incoming']:
+        page_dict['body'] = _strip_graph_links_section(page_dict.get('body', ''))
+
+    return page_dict
+
+
 def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
     """
     Reads a wiki markdown page, extracts frontmatter, markdown, and current Git SHA.
@@ -252,7 +620,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
             synthesized_body = "\n\n".join(body_parts)
             synthesized_md = format_frontmatter_and_body(frontmatter, synthesized_body)
             clean_t = clean_human_title(db_node.title, db_node.slug)
-            return {
+            return _enrich_concept_page_metadata({
                 'exists': True,
                 'rel_path': rel_path,
                 'slug': db_node.slug,
@@ -266,6 +634,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                 'backlinks': get_backlinks_for_slug(db_node.slug),
                 'is_reference': False,
                 'is_full_document': False,
+                'pdf_missing': False,
                 'document_id': None,
                 'pdf_url': None,
                 'authors': None,
@@ -273,7 +642,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                 'doi': None,
                 'incoming_citations': [],
                 'outgoing_citations': [],
-            }
+            })
 
         # Fallback for unexported Document (doc-<id>) or Reference (ref-<id>) records in PostgreSQL
         try:
@@ -297,7 +666,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                 authors_val = (db_ref.authors if db_ref and db_ref.authors else (db_doc.author if db_doc else None))
                 year_val = db_ref.year if db_ref else None
                 doi_val = db_ref.doi if db_ref else None
-                pdf_url_val = db_doc.file.url if db_doc and db_doc.file else None
+                pdf_url_val, pdf_exists = _document_pdf_status(db_doc)
 
                 doc_fm: dict[str, Any] = {
                     'type': 'document' if db_doc else 'reference',
@@ -360,7 +729,8 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                     'last_modified': None,
                     'backlinks': get_backlinks_for_slug(raw_title),
                     'is_reference': True,
-                    'is_full_document': bool(db_doc),
+                    'is_full_document': bool(db_doc and pdf_exists),
+                    'pdf_missing': bool(db_doc and not pdf_exists),
                     'document_id': db_doc.id if db_doc else None,
                     'pdf_url': pdf_url_val,
                     'authors': authors_val,
@@ -368,6 +738,12 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                     'doi': doi_val,
                     'incoming_citations': in_citations,
                     'outgoing_citations': out_citations,
+                    'connections': {'outgoing': [], 'incoming': []},
+                    'relational_statements': [],
+                    'source_document': None,
+                    'concept_id': None,
+                    'issue_flags': [],
+                    'is_grounded': True,
                 }
         except Exception as exc:
             logger.warning("Database fallback for literature page %s skipped: %s", raw_title, exc)
@@ -375,6 +751,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
         return {
             'exists': False,
             'rel_path': rel_path,
+            'slug': raw_title,
             'title': clean_human_title(raw_title, raw_title),
             'clean_title': clean_human_title(raw_title, raw_title),
             'frontmatter': {},
@@ -385,6 +762,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
             'backlinks': [],
             'is_reference': False,
             'is_full_document': False,
+            'pdf_missing': False,
             'document_id': None,
             'pdf_url': None,
             'authors': None,
@@ -392,6 +770,12 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
             'doi': None,
             'incoming_citations': [],
             'outgoing_citations': [],
+            'connections': {'outgoing': [], 'incoming': []},
+            'relational_statements': [],
+            'source_document': None,
+            'concept_id': None,
+            'issue_flags': [],
+            'is_grounded': False,
         }
 
     with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
@@ -423,102 +807,109 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
 
     backlinks = get_backlinks_for_slug(slug)
 
-    # Literature & Reference Enrichment
+    # Literature & Reference Enrichment (ONLY for actual document/reference pages, NEVER chunk concepts!)
+    page_type = str(frontmatter.get('type') or '').lower().strip()
+    role_info = _parse_slug_role(slug)
+    is_concept_page = (
+        page_type == 'concept'
+        or rel_path.startswith('concepts/')
+        or role_info['role'] == 'chunk_concept'
+    )
+
     is_reference = False
     is_full_document = False
+    pdf_missing = False
     document_id = None
     pdf_url = None
-    authors = frontmatter.get('author') or frontmatter.get('authors')
-    year = frontmatter.get('year')
-    doi = frontmatter.get('doi')
+    authors = frontmatter.get('author') or frontmatter.get('authors') if not is_concept_page else None
+    year = frontmatter.get('year') if not is_concept_page else None
+    doi = frontmatter.get('doi') if not is_concept_page else None
     incoming_citations = []
     outgoing_citations = []
 
-    try:
-        from background_resources.models import Document
-        from grobid_client.models import Reference, Citation
+    if not is_concept_page:
+        try:
+            from background_resources.models import Document
+            from grobid_client.models import Reference, Citation
 
-        ref = None
-        doc = None
+            ref = None
+            doc = None
 
-        ref_id_m = re.search(r'ref-(\d+)', slug)
-        doc_id_m = re.search(r'doc-(\d+)', slug)
+            ref_id_m = re.match(r'^ref-(\d+)(?:-|$)', slug, re.IGNORECASE)
+            doc_id_m = re.match(r'^doc-(\d+)(?:-|$)', slug, re.IGNORECASE)
 
-        if ref_id_m:
-            ref_id = int(ref_id_m.group(1))
-            ref = Reference.objects.filter(id=ref_id).select_related('document').first()
-            if ref:
+            if ref_id_m:
+                ref_id = int(ref_id_m.group(1))
+                ref = Reference.objects.filter(id=ref_id).select_related('document').first()
+                if ref:
+                    is_reference = True
+                    if ref.document:
+                        doc = ref.document
+            elif doc_id_m:
+                doc_id = int(doc_id_m.group(1))
+                doc = Document.objects.filter(id=doc_id).first()
+                if doc:
+                    is_reference = True
+                    ref = getattr(doc, 'grobid_metadata', None)
+            elif rel_path.startswith('references'):
                 is_reference = True
-                if ref.document:
+                ref = Reference.objects.filter(title__iexact=title).select_related('document').first()
+                if ref and ref.document:
                     doc = ref.document
-                    is_full_document = True
-        elif doc_id_m:
-            doc_id = int(doc_id_m.group(1))
-            doc = Document.objects.filter(id=doc_id).first()
-            if doc:
-                is_full_document = True
+            elif rel_path.startswith('documents'):
                 is_reference = True
-                ref = getattr(doc, 'grobid_metadata', None)
-        elif rel_path.startswith('references'):
-            is_reference = True
-            ref = Reference.objects.filter(title__iexact=title).select_related('document').first()
-            if ref and ref.document:
-                doc = ref.document
-                is_full_document = True
-        elif rel_path.startswith('documents'):
-            is_full_document = True
-            is_reference = True
-            doc = Document.objects.filter(title__iexact=title).first()
+                doc = Document.objects.filter(title__iexact=title).first()
+                if doc:
+                    ref = getattr(doc, 'grobid_metadata', None)
+
             if doc:
-                ref = getattr(doc, 'grobid_metadata', None)
+                document_id = doc.id
+                pdf_url, pdf_exists = _document_pdf_status(doc)
+                is_full_document = pdf_exists
+                pdf_missing = not pdf_exists
 
-        if doc:
-            document_id = doc.id
-            if doc.file:
-                pdf_url = doc.file.url
+            if ref:
+                authors = ref.authors or authors
+                year = ref.year or year
+                doi = ref.doi or doi
 
-        if ref:
-            authors = ref.authors or authors
-            year = ref.year or year
-            doi = ref.doi or doi
-
-            in_cits = Citation.objects.filter(target_reference=ref).select_related('source_reference__document')[:30]
-            for cit in in_cits:
-                src_ref = cit.source_reference
-                src_doc = getattr(src_ref, 'document', None)
-                src_slug = (
-                    f"doc-{src_doc.id}-{re.sub(r'[^a-zA-Z0-9]', '-', src_doc.title.lower())[:40]}"
-                    if src_doc
-                    else f"ref-{src_ref.id}-{re.sub(r'[^a-zA-Z0-9]', '-', (src_ref.title or 'ref').lower())[:40]}"
-                )
-                incoming_citations.append({
-                    'source_title': clean_human_title(src_ref.title or (src_doc.title if src_doc else 'Unknown Source')),
-                    'source_slug': src_slug,
-                    'is_full_document': bool(src_doc),
-                    'context_text': cit.context_text,
-                    'raw_reference_string': cit.raw_reference_string,
-                })
-
-            out_cits = Citation.objects.filter(source_reference=ref).select_related('target_reference__document')[:30]
-            for cit in out_cits:
-                tgt_ref = cit.target_reference
-                if tgt_ref:
-                    tgt_doc = getattr(tgt_ref, 'document', None)
-                    tgt_slug = (
-                        f"doc-{tgt_doc.id}-{re.sub(r'[^a-zA-Z0-9]', '-', tgt_doc.title.lower())[:40]}"
-                        if tgt_doc
-                        else f"ref-{tgt_ref.id}-{re.sub(r'[^a-zA-Z0-9]', '-', (tgt_ref.title or 'ref').lower())[:40]}"
+                in_cits = Citation.objects.filter(target_reference=ref).select_related('source_reference__document')[:30]
+                for cit in in_cits:
+                    src_ref = cit.source_reference
+                    src_doc = getattr(src_ref, 'document', None)
+                    src_slug = (
+                        f"doc-{src_doc.id}-{re.sub(r'[^a-zA-Z0-9]', '-', src_doc.title.lower())[:40]}"
+                        if src_doc
+                        else f"ref-{src_ref.id}-{re.sub(r'[^a-zA-Z0-9]', '-', (src_ref.title or 'ref').lower())[:40]}"
                     )
-                    outgoing_citations.append({
-                        'target_title': clean_human_title(tgt_ref.title or 'Unknown Target'),
-                        'target_slug': tgt_slug,
-                        'is_full_document': bool(tgt_doc),
+                    incoming_citations.append({
+                        'source_title': clean_human_title(src_ref.title or (src_doc.title if src_doc else 'Unknown Source')),
+                        'source_slug': src_slug,
+                        'is_full_document': bool(src_doc),
+                        'context_text': cit.context_text,
                         'raw_reference_string': cit.raw_reference_string,
                     })
-    except Exception as e:
-        logger.warning("Error fetching literature reference metadata for %s: %s", slug, e)
 
-    return {
+                out_cits = Citation.objects.filter(source_reference=ref).select_related('target_reference__document')[:30]
+                for cit in out_cits:
+                    tgt_ref = cit.target_reference
+                    if tgt_ref:
+                        tgt_doc = getattr(tgt_ref, 'document', None)
+                        tgt_slug = (
+                            f"doc-{tgt_doc.id}-{re.sub(r'[^a-zA-Z0-9]', '-', tgt_doc.title.lower())[:40]}"
+                            if tgt_doc
+                            else f"ref-{tgt_ref.id}-{re.sub(r'[^a-zA-Z0-9]', '-', (tgt_ref.title or 'ref').lower())[:40]}"
+                        )
+                        outgoing_citations.append({
+                            'target_title': clean_human_title(tgt_ref.title or 'Unknown Target'),
+                            'target_slug': tgt_slug,
+                            'is_full_document': bool(tgt_doc),
+                            'raw_reference_string': cit.raw_reference_string,
+                        })
+        except Exception as e:
+            logger.warning("Error fetching literature reference metadata for %s: %s", slug, e)
+
+    result_page = {
         'exists': True,
         'rel_path': str(file_path.relative_to(wiki_root)),
         'slug': slug,
@@ -532,6 +923,7 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
         'backlinks': backlinks,
         'is_reference': is_reference,
         'is_full_document': is_full_document,
+        'pdf_missing': pdf_missing,
         'document_id': document_id,
         'pdf_url': pdf_url,
         'authors': authors,
@@ -539,7 +931,16 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
         'doi': doi,
         'incoming_citations': incoming_citations,
         'outgoing_citations': outgoing_citations,
+        'connections': {'outgoing': [], 'incoming': []},
+        'relational_statements': [],
+        'source_document': None,
+        'concept_id': None,
+        'issue_flags': [],
+        'is_grounded': True,
     }
+    if is_concept_page:
+        return _enrich_concept_page_metadata(result_page)
+    return result_page
 
 
 def save_and_commit_page(
@@ -913,15 +1314,15 @@ def search_wiki_links(query: str, limit: int = 15) -> list[dict[str, Any]]:
 def get_backlinks_for_slug(slug: str) -> list[dict[str, str]]:
     """
     Finds all Markdown files that contain [[slug]].
-    Extracts an excerpt of the context around the link.
+    Extracts an excerpt of the context around the link, deduplicating by source slug.
     """
     wiki_root = get_wiki_root().resolve()
     if not wiki_root.is_dir():
         return []
-    backlinks = []
+    by_slug: dict[str, dict[str, str]] = {}
     target_pattern = re.compile(rf'\[\[{re.escape(slug)}(?:\|[^\]]+)?\]\]', re.IGNORECASE)
 
-    for path in wiki_root.rglob('*.md'):
+    for path in sorted(wiki_root.rglob('*.md')):
         if not path.is_file() or path.stem == slug:
             continue
         try:
@@ -944,16 +1345,20 @@ def get_backlinks_for_slug(slug: str) -> list[dict[str, str]]:
                 raw_title = fm.get('title') or path.stem
                 title = clean_human_title(raw_title, path.stem)
 
-                backlinks.append({
+                entry = {
                     'rel_path': rel,
                     'slug': path.stem,
                     'title': title,
                     'snippet': snippet,
-                })
+                }
+                # Prefer canonical derived/ path for doc-* slugs if stale abstract/ duplicate also exists
+                existing = by_slug.get(path.stem)
+                if existing is None or ('/derived/' in rel and '/derived/' not in existing['rel_path']):
+                    by_slug[path.stem] = entry
         except Exception as e:
             logger.debug("Could not inspect backlink in %s: %s", path, e)
 
-    return backlinks
+    return list(by_slug.values())
 
 
 def cleanup_defective_concepts(dry_run: bool = True) -> dict[str, Any]:
@@ -1319,7 +1724,7 @@ def get_synthesis_matrix_data() -> dict[str, Any]:
                 'title': clean_human_title(d.title),
                 'author': d.author or 'Unknown',
                 'slug': f"doc-{d.id}",
-                'file_url': d.file.url if d.file else None
+                'file_url': _document_pdf_status(d)[0]
             },
             'cells': row_cells
         })
@@ -1328,3 +1733,398 @@ def get_synthesis_matrix_data() -> dict[str, Any]:
         'concept_headers': concept_headers,
         'rows': rows,
     }
+
+
+def _serialize_chunk_for_grounding(chunk, match_basis: str = "verified") -> dict[str, Any]:
+    meta = chunk.metadata if isinstance(chunk.metadata, dict) else {}
+    try:
+        citation = chunk.get_citation()
+    except Exception:
+        citation = chunk.chunk_id
+    return {
+        'id': chunk.id,
+        'chunk_id': chunk.chunk_id,
+        'text_content': chunk.text_content or '',
+        'section': meta.get('section') or meta.get('section_title') or meta.get('filename') or '',
+        'citation': citation,
+        'match_basis': match_basis,
+    }
+
+
+def inspect_concept_source_grounding(slug: str) -> dict[str, Any]:
+    """
+    Inspects whether a ConceptNode is grounded on a verified RAGChunk.
+    When source_chunk is NULL, honestly admits the missing link, checks parent
+    Document storage status, and proposes the best-matching RAGChunk candidate
+    so the user can re-ground, flag/restore the document, or delete the entry.
+    """
+    from background_resources.models import Document, RAGChunk
+    from grips.models import ConceptNode
+    from pgvector.django import CosineDistance
+
+    node = ConceptNode.objects.select_related('domain', 'source_chunk').filter(slug__iexact=slug).first()
+    if node is None:
+        return {
+            'exists': False,
+            'is_grounded': False,
+            'status_message': f"No database ConceptNode found for '{slug}'.",
+            'grounded_chunk': None,
+            'candidate_chunk': None,
+            'document': None,
+            'issue_flags': [],
+        }
+
+    # Resolve parent Document if derivable
+    role_info = _parse_slug_role(node.slug)
+    doc = None
+    if node.source_chunk:
+        doc = node.source_chunk.document
+    if doc is None and role_info.get('doc_id'):
+        doc = Document.objects.filter(id=role_info['doc_id']).first()
+    if doc is None:
+        parent_edge = (
+            node.incoming_edges.filter(relationship_type='INCLUDES', source__slug__startswith='doc-')
+            .select_related('source')
+            .first()
+        )
+        if parent_edge:
+            p_info = _parse_slug_role(parent_edge.source.slug)
+            if p_info.get('doc_id'):
+                doc = Document.objects.filter(id=p_info['doc_id']).first()
+
+    doc_info = None
+    if doc is not None:
+        _, pdf_exists = _document_pdf_status(doc)
+        doc_info = {
+            'id': doc.id,
+            'title': clean_human_title(doc.title),
+            'pdf_exists': pdf_exists,
+            'admin_url': f"/admin/background_resources/document/{doc.id}/change/",
+        }
+
+    if node.source_chunk is not None:
+        return {
+            'exists': True,
+            'concept_id': node.id,
+            'slug': node.slug,
+            'title': clean_human_title(node.title, node.slug),
+            'is_grounded': True,
+            'status_message': "This concept is explicitly grounded on a linked RAGChunk.",
+            'grounded_chunk': _serialize_chunk_for_grounding(node.source_chunk, match_basis="linked_fk"),
+            'candidate_chunk': None,
+            'document': doc_info,
+            'issue_flags': list(node.issue_flags or []),
+        }
+
+    # Missing source_chunk: search for best candidate chunk
+    missing_notes = ["The primary source_chunk link is missing on this concept entry."]
+    if doc_info and not doc_info['pdf_exists']:
+        missing_notes.append(
+            f"The underlying source file for '{doc_info['title']}' is also missing from media storage."
+        )
+
+    base_qs = RAGChunk.objects.exclude(text_content__isnull=True).exclude(text_content='')
+    scoped_qs = RAGChunk.objects.none()
+    match_scope = "corpus"
+    if doc is not None:
+        from django.db.models import Q
+        q_doc = Q(metadata__document_id=doc.id) | Q(metadata__document_id=str(doc.id))
+        if doc.indexed_hash:
+            q_doc |= Q(metadata__indexed_hash=doc.indexed_hash)
+        if doc.file and doc.file.name:
+            q_doc |= Q(metadata__filename=doc.file.name)
+        scoped_qs = base_qs.filter(q_doc)
+        if scoped_qs.exists():
+            match_scope = "parent_document"
+
+    search_pool = scoped_qs if scoped_qs.exists() else base_qs
+    candidate = None
+    basis_label = ""
+
+    if node.embedding is not None:
+        vec_pool = search_pool.exclude(embedding__isnull=True)
+        if vec_pool.exists():
+            candidate = (
+                vec_pool.annotate(distance=CosineDistance('embedding', node.embedding))
+                .order_by('distance')
+                .first()
+            )
+            if candidate is not None:
+                dist = getattr(candidate, 'distance', None)
+                sim_pct = f"{max(0.0, (1.0 - float(dist)) * 100):.0f}%" if dist is not None else "vector"
+                basis_label = f"Best semantic match ({sim_pct}, scope: {match_scope})"
+
+    if candidate is None and search_pool.exists():
+        # Lexical token overlap fallback
+        target_tokens = {
+            t for t in re.findall(r'[a-z0-9]{4,}', f"{node.title} {node.narrative_content or ''}".lower())
+        }
+        best_score = -1
+        for ch in search_pool[:200]:
+            ch_tokens = set(re.findall(r'[a-z0-9]{4,}', (ch.text_content or '').lower()))
+            overlap = len(target_tokens & ch_tokens)
+            if overlap > best_score:
+                best_score = overlap
+                candidate = ch
+        if candidate is not None:
+            basis_label = f"Best lexical match ({max(0, best_score)} shared terms, scope: {match_scope})"
+
+    if candidate is None:
+        missing_notes.append("No indexed RAGChunks are currently available in PostgreSQL to compare against.")
+
+    return {
+        'exists': True,
+        'concept_id': node.id,
+        'slug': node.slug,
+        'title': clean_human_title(node.title, node.slug),
+        'is_grounded': False,
+        'status_message': " ".join(missing_notes),
+        'grounded_chunk': None,
+        'candidate_chunk': _serialize_chunk_for_grounding(candidate, match_basis=basis_label) if candidate else None,
+        'document': doc_info,
+        'issue_flags': list(node.issue_flags or []),
+        'restore_library_url': doc_info['admin_url'] if doc_info else '/admin/background_resources/document/',
+    }
+
+
+def apply_concept_grounding_decision(
+    slug: str,
+    action: str,
+    chunk_id: str | None = None,
+    author_name: str = "Wiki Reviewer",
+    author_email: str = "wiki@verbal.local",
+) -> dict[str, Any]:
+    """
+    Executes one of the 3 epistemic grounding decisions on a ConceptNode:
+    - 'reground': binds node.source_chunk to the selected RAGChunk and clears needs_citation.
+    - 'flag_citation': suspends judgment by flagging 'needs_citation' and returning the Document restore URL.
+    - 'delete': deletes the unverified/hallucinated ConceptNode and cleans up any OKF .md file.
+    """
+    from background_resources.models import RAGChunk
+    from grips.models import ConceptNode
+
+    node = ConceptNode.objects.select_related('domain').filter(slug__iexact=slug).first()
+    if node is None:
+        return {'success': False, 'error': f"ConceptNode '{slug}' not found.", 'status_code': 404}
+
+    if action == "reground":
+        if not chunk_id:
+            return {'success': False, 'error': "chunk_id is required to re-ground a concept.", 'status_code': 400}
+        chunk = RAGChunk.objects.filter(chunk_id=str(chunk_id)).first()
+        if chunk is None and str(chunk_id).isdigit():
+            chunk = RAGChunk.objects.filter(id=int(chunk_id)).first()
+        if chunk is None:
+            return {'success': False, 'error': f"RAGChunk '{chunk_id}' not found.", 'status_code': 404}
+
+        flags = [f for f in (node.issue_flags or []) if f != ConceptNode.ConceptNodeFlags.NEEDS_CITATION]
+        node.source_chunk = chunk
+        node.issue_flags = flags
+        node.save(update_fields=['source_chunk', 'issue_flags'])
+        return {
+            'success': True,
+            'action': 'reground',
+            'message': f"Re-grounded '{node.title}' on chunk {chunk.chunk_id}.",
+            'chunk_id': chunk.chunk_id,
+        }
+
+    if action == "flag_citation":
+        flags = list(node.issue_flags or [])
+        if ConceptNode.ConceptNodeFlags.NEEDS_CITATION not in flags:
+            flags.append(ConceptNode.ConceptNodeFlags.NEEDS_CITATION)
+            node.issue_flags = flags
+            node.save(update_fields=['issue_flags'])
+        info = inspect_concept_source_grounding(node.slug)
+        return {
+            'success': True,
+            'action': 'flag_citation',
+            'message': "Flagged concept as 'Needs Citation' pending source document restoration.",
+            'restore_url': info.get('restore_library_url', '/admin/background_resources/document/'),
+            'issue_flags': flags,
+        }
+
+    if action == "delete":
+        # Determine sensible redirect target before deleting
+        redirect_url = "/wiki/"
+        parent_edge = (
+            node.incoming_edges.filter(relationship_type='INCLUDES')
+            .select_related('source')
+            .first()
+        )
+        if parent_edge:
+            redirect_url = f"/wiki/{parent_edge.source.slug}/"
+
+        wiki_root = get_wiki_root().resolve()
+        if wiki_root.is_dir():
+            removed_rels = []
+            for md_file in wiki_root.rglob(f"{node.slug}.md"):
+                try:
+                    rel = str(md_file.relative_to(wiki_root))
+                    md_file.unlink()
+                    removed_rels.append(rel)
+                except OSError:
+                    pass
+            if removed_rels and (wiki_root / '.git').exists():
+                commit_env = os.environ.copy()
+                commit_env['GIT_AUTHOR_NAME'] = author_name
+                commit_env['GIT_AUTHOR_EMAIL'] = author_email
+                commit_env['GIT_COMMITTER_NAME'] = author_name
+                commit_env['GIT_COMMITTER_EMAIL'] = author_email
+                for rel in removed_rels:
+                    _run_wiki_git(['rm', '-f', '--ignore-unmatch', rel])
+                _run_wiki_git(['commit', '-m', f"Delete unverified concept '{node.slug}'"], env=commit_env)
+
+        deleted_title = node.title
+        node.delete()
+        return {
+            'success': True,
+            'action': 'delete',
+            'message': f"Deleted unverified concept '{deleted_title}'.",
+            'redirect_url': redirect_url,
+        }
+
+    return {'success': False, 'error': f"Unsupported grounding action '{action}'.", 'status_code': 400}
+
+
+def _serialize_tree_node(
+    node,
+    children_by_parent: dict[int, list],
+    active_id: int | None,
+    expanded_ids: set[int],
+    visited: set[int] | None = None,
+) -> dict[str, Any]:
+    visited = set(visited or set())
+    visited.add(node.id)
+    direct_children = [c for c in children_by_parent.get(node.id, []) if c.id not in visited]
+    is_expanded = node.id in expanded_ids
+    role_info = _parse_slug_role(node.slug)
+    return {
+        'id': node.id,
+        'slug': node.slug,
+        'title': clean_human_title(node.title, node.slug),
+        'short_badge': role_info['short_badge'] if role_info['role'] != 'domain_concept' else '',
+        'has_children': len(direct_children) > 0,
+        'is_active': node.id == active_id,
+        'is_expanded': is_expanded,
+        'children': [
+            _serialize_tree_node(ch, children_by_parent, active_id, expanded_ids, visited)
+            for ch in direct_children
+        ] if is_expanded else [],
+    }
+
+
+def get_wiki_sidebar_tree(active_slug: str | None = None) -> dict[str, Any]:
+    """
+    Builds the Domain -> Root ConceptNodes -> expandable INCLUDES children hierarchy
+    for the persistent /wiki/ navigation sidebar, pre-expanding the active concept's
+    domain and INCLUDES ancestor chain.
+    """
+    try:
+        from grips.models import ConceptNode, Domain, KnowledgeEdge
+    except Exception:
+        return {'domains': [], 'active_slug': active_slug}
+
+    all_domains = list(Domain.objects.all().order_by('name'))
+    all_nodes = list(ConceptNode.objects.select_related('domain').all().order_by('title'))
+    nodes_by_id = {n.id: n for n in all_nodes}
+
+    includes_edges = list(
+        KnowledgeEdge.objects.filter(relationship_type='INCLUDES').values_list('source_id', 'target_id')
+    )
+    children_by_parent: dict[int, list] = {}
+    parents_by_child: dict[int, list[int]] = {}
+    included_child_ids: set[int] = set()
+
+    for src_id, tgt_id in includes_edges:
+        if src_id in nodes_by_id and tgt_id in nodes_by_id and src_id != tgt_id:
+            children_by_parent.setdefault(src_id, []).append(nodes_by_id[tgt_id])
+            parents_by_child.setdefault(tgt_id, []).append(src_id)
+            included_child_ids.add(tgt_id)
+
+    for p_id in children_by_parent:
+        children_by_parent[p_id].sort(key=lambda n: clean_human_title(n.title, n.slug))
+
+    active_node = None
+    if active_slug:
+        s_lower = active_slug.lower()
+        active_node = next((n for n in all_nodes if n.slug.lower() == s_lower), None)
+
+    active_id = active_node.id if active_node else None
+    active_domain_id = active_node.domain_id if active_node else None
+    expanded_ids: set[int] = set()
+
+    if active_id is not None:
+        # Walk up INCLUDES parents so the active node is visible immediately on load
+        stack = list(parents_by_child.get(active_id, []))
+        seen_anc: set[int] = {active_id}
+        while stack:
+            anc_id = stack.pop()
+            if anc_id in seen_anc:
+                continue
+            seen_anc.add(anc_id)
+            expanded_ids.add(anc_id)
+            stack.extend(parents_by_child.get(anc_id, []))
+
+    nodes_by_domain: dict[int, list] = {}
+    for n in all_nodes:
+        nodes_by_domain.setdefault(n.domain_id, []).append(n)
+
+    domain_trees = []
+    for dom in all_domains:
+        dom_nodes = nodes_by_domain.get(dom.id, [])
+        roots = [n for n in dom_nodes if n.id not in included_child_ids]
+        if not roots and dom_nodes:
+            roots = dom_nodes
+        roots.sort(key=lambda n: clean_human_title(n.title, n.slug))
+        is_dom_open = (dom.id == active_domain_id) or (active_domain_id is None and len(all_domains) == 1)
+        domain_trees.append({
+            'id': dom.id,
+            'name': dom.name,
+            'concept_count': len(dom_nodes),
+            'is_expanded': is_dom_open,
+            'roots': [
+                _serialize_tree_node(r, children_by_parent, active_id, expanded_ids)
+                for r in roots
+            ],
+        })
+
+    return {
+        'domains': domain_trees,
+        'active_slug': active_slug,
+    }
+
+
+def get_wiki_concept_children(concept_id: int, active_slug: str | None = None) -> list[dict[str, Any]]:
+    """Returns serialized INCLUDES child ConceptNodes for lazy sidebar expansion."""
+    from grips.models import ConceptNode, KnowledgeEdge
+
+    child_edges = list(
+        KnowledgeEdge.objects.filter(source_id=concept_id, relationship_type='INCLUDES')
+        .select_related('target')
+    )
+    children = [e.target for e in child_edges if e.target_id != concept_id]
+    if not children:
+        return []
+
+    child_ids = [c.id for c in children]
+    grandchild_sources = set(
+        KnowledgeEdge.objects.filter(source_id__in=child_ids, relationship_type='INCLUDES')
+        .values_list('source_id', flat=True)
+    )
+    active_lower = (active_slug or '').lower()
+
+    items = []
+    for ch in children:
+        role_info = _parse_slug_role(ch.slug)
+        items.append({
+            'id': ch.id,
+            'slug': ch.slug,
+            'title': clean_human_title(ch.title, ch.slug),
+            'short_badge': role_info['short_badge'] if role_info['role'] != 'domain_concept' else '',
+            'has_children': ch.id in grandchild_sources,
+            'is_active': ch.slug.lower() == active_lower,
+            'is_expanded': False,
+            'children': [],
+        })
+    items.sort(key=lambda x: x['title'])
+    return items
+

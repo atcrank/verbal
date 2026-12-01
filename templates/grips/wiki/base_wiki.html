@@ -179,13 +179,163 @@
         }
         .btn-secondary:hover { background-color: var(--bg-card-hover); }
 
+        /* Shell Layout with Collapsible Explorer Sidebar */
+        .wiki-shell {
+            flex: 1;
+            display: flex;
+            align-items: stretch;
+            min-height: 0;
+        }
+
+        aside.wiki-sidebar {
+            width: 285px;
+            flex-shrink: 0;
+            background-color: var(--bg-surface);
+            border-right: 1px solid var(--border-color);
+            padding: 1.1rem 0.85rem;
+            overflow-y: auto;
+            transition: width 0.18s ease, padding 0.18s ease, opacity 0.15s ease;
+        }
+
+        body.sidebar-collapsed aside.wiki-sidebar {
+            width: 0;
+            padding-left: 0;
+            padding-right: 0;
+            border-right: none;
+            overflow: hidden;
+            opacity: 0;
+        }
+
+        .sidebar-header-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 0.75rem;
+            padding: 0 0.25rem;
+        }
+
+        .sidebar-heading {
+            font-size: 0.78rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: var(--text-muted);
+        }
+
+        .wiki-domain-details {
+            margin-bottom: 0.55rem;
+            border-radius: 6px;
+        }
+
+        .wiki-domain-summary {
+            list-style: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.38rem 0.5rem;
+            border-radius: 6px;
+            font-size: 0.84rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            user-select: none;
+        }
+        .wiki-domain-summary::-webkit-details-marker { display: none; }
+        .wiki-domain-summary:hover { background-color: var(--bg-card); }
+
+        .wiki-domain-caret, .wiki-tree-caret {
+            display: inline-block;
+            font-size: 0.72rem;
+            color: var(--text-muted);
+            transition: transform 0.15s ease;
+            margin-right: 0.35rem;
+            width: 12px;
+            text-align: center;
+            flex-shrink: 0;
+        }
+        details[open] > summary > .wiki-domain-caret,
+        details[open] > summary > .wiki-tree-caret,
+        details[open] > summary .wiki-domain-caret {
+            transform: rotate(90deg);
+            color: var(--accent-teal);
+        }
+
+        .wiki-domain-body {
+            margin-left: 0.55rem;
+            padding-left: 0.55rem;
+            border-left: 1px solid var(--border-color);
+            margin-top: 0.2rem;
+        }
+
+        .wiki-tree-node { margin: 2px 0; }
+        .wiki-tree-summary, .wiki-tree-leaf {
+            list-style: none;
+            display: flex;
+            align-items: baseline;
+            gap: 0.25rem;
+            padding: 0.24rem 0.4rem;
+            border-radius: 5px;
+            font-size: 0.81rem;
+            cursor: pointer;
+        }
+        .wiki-tree-summary::-webkit-details-marker { display: none; }
+        .wiki-tree-summary:hover, .wiki-tree-leaf:hover { background-color: var(--bg-card); }
+
+        .wiki-tree-bullet {
+            color: var(--text-muted);
+            font-size: 0.75rem;
+            width: 12px;
+            text-align: center;
+            flex-shrink: 0;
+            margin-right: 0.15rem;
+        }
+
+        a.wiki-tree-link {
+            color: var(--text-secondary);
+            text-decoration: none;
+            line-height: 1.35;
+            word-break: break-word;
+            flex: 1;
+        }
+        a.wiki-tree-link:hover { color: var(--text-primary); text-decoration: underline; }
+        a.wiki-tree-link.active, .wiki-tree-active > .wiki-tree-leaf > a.wiki-tree-link {
+            color: #c7d2fe;
+            font-weight: 600;
+        }
+        .wiki-tree-active > .wiki-tree-summary,
+        .wiki-tree-active > .wiki-tree-leaf {
+            background-color: rgba(99, 102, 241, 0.16);
+            border-left: 2px solid var(--accent-primary);
+        }
+
+        .wiki-tree-badge {
+            font-size: 0.66rem;
+            padding: 1px 5px;
+            border-radius: 4px;
+            background: rgba(148, 163, 184, 0.12);
+            color: var(--text-muted);
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        .wiki-tree-children {
+            margin-left: 0.55rem;
+            padding-left: 0.55rem;
+            border-left: 1px dashed var(--border-color);
+        }
+
         /* Main Content Layout */
         main.wiki-main {
             flex: 1;
-            max-width: 1200px;
+            max-width: 1120px;
+            min-width: 0;
             width: 100%;
             margin: 0 auto;
-            padding: 2rem 1.5rem;
+            padding: 2rem 1.75rem;
+        }
+
+        @media (max-width: 960px) {
+            aside.wiki-sidebar { width: 240px; }
         }
 
         /* Typography & Markdown Body */
@@ -291,9 +441,14 @@
 
     <!-- Header Navigation -->
     <header class="wiki-header">
-        <a href="{% url 'wiki:index' %}" class="header-brand">
-            <span>📚 Grips OKF Wiki</span>
-        </a>
+        <div style="display: flex; align-items: center; gap: 0.6rem;">
+            <button type="button" id="btn-toggle-wiki-sidebar" class="btn btn-secondary" style="padding: 0.38rem 0.6rem;" title="Toggle Knowledge Explorer Sidebar">
+                <span>☰</span>
+            </button>
+            <a href="{% url 'wiki:index' %}" class="header-brand">
+                <span>📚 Grips OKF Wiki</span>
+            </a>
+        </div>
 
         <!-- Global Header Autocomplete Search -->
         <div class="search-container">
@@ -327,21 +482,91 @@
         </div>
     </header>
 
-    <!-- Main Content Block -->
-    <main class="wiki-main">
-        {% block content %}{% endblock %}
-    </main>
+    <!-- Persistent Sidebar + Main Content Shell -->
+    <div class="wiki-shell">
+        <aside id="wiki-explorer-sidebar" class="wiki-sidebar" aria-label="Knowledge Domain Explorer">
+            <div class="sidebar-header-row">
+                <span class="sidebar-heading">📂 Domain Explorer</span>
+                <a href="{% url 'wiki:index' %}" style="font-size: 0.74rem; color: var(--link-color); text-decoration: none;">Index</a>
+            </div>
+
+            {% if sidebar_tree and sidebar_tree.domains %}
+                {% for dom in sidebar_tree.domains %}
+                <details class="wiki-domain-details" {% if dom.is_expanded %}open{% endif %}>
+                    <summary class="wiki-domain-summary">
+                        <span style="display: flex; align-items: center; min-width: 0;">
+                            <span class="wiki-domain-caret">▸</span>
+                            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ dom.name }}</span>
+                        </span>
+                        <span style="font-size: 0.7rem; color: var(--text-muted); margin-left: 6px;">{{ dom.concept_count }}</span>
+                    </summary>
+                    <div class="wiki-domain-body">
+                        {% include "grips/wiki/partials/sidebar_tree_nodes.html" with nodes=dom.roots %}
+                    </div>
+                </details>
+                {% endfor %}
+            {% else %}
+                <div style="font-size: 0.8rem; color: var(--text-muted); padding: 0.5rem 0.25rem;">
+                    No domains populated yet.
+                </div>
+            {% endif %}
+        </aside>
+
+        <!-- Main Content Block -->
+        <main class="wiki-main">
+            {% block content %}{% endblock %}
+        </main>
+    </div>
 
     <!-- Footer -->
     <footer class="wiki-footer">
         Grips Knowledge Base &bull; Target: <code>workspaces/grips_okf</code>
     </footer>
 
-    <!-- Global Search Keyboard Shortcuts & Dismissal -->
+    <!-- Global Search, Sidebar Toggle & Lazy Tree Loader -->
     <script>
         document.addEventListener('DOMContentLoaded', () => {
             const input = document.getElementById('global-wiki-search');
             const dropdown = document.getElementById('search-dropdown');
+            const sidebarBtn = document.getElementById('btn-toggle-wiki-sidebar');
+            const sidebar = document.getElementById('wiki-explorer-sidebar');
+            const activeSlug = "{{ sidebar_tree.active_slug|default:''|escapejs }}";
+
+            if (localStorage.getItem('verbal_wiki_sidebar_collapsed') === '1') {
+                document.body.classList.add('sidebar-collapsed');
+            }
+            if (sidebarBtn) {
+                sidebarBtn.addEventListener('click', () => {
+                    const collapsed = document.body.classList.toggle('sidebar-collapsed');
+                    localStorage.setItem('verbal_wiki_sidebar_collapsed', collapsed ? '1' : '0');
+                });
+            }
+
+            // Lazy-load INCLUDES children when expanding any unloaded concept node in the sidebar
+            function bindTreeLazyLoad(rootEl) {
+                if (!rootEl) return;
+                rootEl.querySelectorAll('details.wiki-tree-details').forEach((det) => {
+                    if (det.dataset.bound === '1') return;
+                    det.dataset.bound = '1';
+                    det.addEventListener('toggle', async () => {
+                        if (!det.open || det.dataset.loaded === 'true') return;
+                        const cid = det.dataset.conceptId;
+                        const target = document.getElementById(`wiki-tree-children-${cid}`);
+                        if (!cid || !target) return;
+                        try {
+                            const resp = await fetch(`/wiki/api/tree-children/${cid}/?active=${encodeURIComponent(activeSlug)}`);
+                            if (resp.ok) {
+                                target.innerHTML = await resp.text();
+                                det.dataset.loaded = 'true';
+                                bindTreeLazyLoad(target);
+                            }
+                        } catch (err) {
+                            target.innerHTML = '<div style="font-size:0.72rem;color:#f87171;">Failed to load children.</div>';
+                        }
+                    });
+                });
+            }
+            bindTreeLazyLoad(sidebar);
 
             document.addEventListener('keydown', (e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {

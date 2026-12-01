@@ -2,9 +2,10 @@ import os
 import re
 import yaml
 import subprocess
+from pathlib import Path
 from django.core.management.base import BaseCommand
+from grips import wiki_service
 from grips.models import ConceptNode, KnowledgeEdge
-from grips.wiki_service import get_wiki_root
 from background_resources.models import Document
 from grobid_client.models import Reference, Citation
 
@@ -43,7 +44,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         overwrite_docs = bool(options.get("overwrite_docs"))
-        export_dir = str(get_wiki_root().resolve())
+        export_dir = str(wiki_service.get_wiki_root().resolve())
         os.makedirs(export_dir, exist_ok=True)
         
         concepts_dir = os.path.join(export_dir, 'concepts')
@@ -68,6 +69,14 @@ class Command(BaseCommand):
             
             filename = f"{node.slug}.md"
             filepath = os.path.join(node_dir, filename)
+
+            # Remove stale duplicate <slug>.md files if concept moved between abstract/ and derived/ or domains
+            for existing_md in Path(concepts_dir).rglob(filename):
+                if os.path.abspath(str(existing_md)) != os.path.abspath(filepath):
+                    try:
+                        existing_md.unlink()
+                    except OSError:
+                        pass
             
             frontmatter = {
                 'type': 'concept',
@@ -215,7 +224,7 @@ class Command(BaseCommand):
             if not os.path.exists(os.path.join(export_dir, '.git')):
                 subprocess.run([*git_base, 'init'], cwd=export_dir, env=git_env, check=True, capture_output=True)
             
-            subprocess.run([*git_base, 'add', '.'], cwd=export_dir, env=git_env, check=True, capture_output=True)
+            subprocess.run([*git_base, 'add', '-A'], cwd=export_dir, env=git_env, check=True, capture_output=True)
             
             status = subprocess.run([*git_base, 'status', '--porcelain'], cwd=export_dir, env=git_env, capture_output=True, text=True)
             if status.stdout.strip():

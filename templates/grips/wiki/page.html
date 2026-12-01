@@ -67,14 +67,151 @@
     }
     .badge-sha:hover { text-decoration: underline; }
 
-    .focus-hint-box {
-        margin-top: 1rem;
-        padding: 0.75rem 1rem;
-        background: rgba(20, 184, 166, 0.08);
-        border-left: 3px solid var(--accent-teal);
-        border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    /* Subtle Origin & Scope Popover */
+    details.origin-popover {
+        position: relative;
+        display: inline-block;
+    }
+    details.origin-popover > summary {
+        list-style: none;
+        cursor: pointer;
+        user-select: none;
+    }
+    details.origin-popover > summary::-webkit-details-marker { display: none; }
+    .origin-popover-card {
+        position: absolute;
+        top: calc(100% + 6px);
+        left: 0;
+        z-index: 60;
+        width: min(420px, 85vw);
+        background: var(--bg-surface);
+        border: 1px solid var(--border-highlight);
+        border-radius: var(--radius-md);
+        box-shadow: var(--shadow-lg);
+        padding: 0.85rem 1rem;
+        font-size: 0.83rem;
+        color: var(--text-secondary);
+        line-height: 1.5;
+    }
+
+    /* Compact Source Document Strip for Level-1 Chunk Concepts */
+    .source-doc-strip {
+        margin-top: 0.85rem;
+        padding: 0.6rem 0.95rem;
+        background: rgba(99, 102, 241, 0.08);
+        border: 1px solid rgba(99, 102, 241, 0.25);
+        border-radius: var(--radius-md);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+        font-size: 0.88rem;
+    }
+
+    /* Collapsible Concept Position & Scope Details Block */
+    details.scope-details {
+        margin-top: 1.5rem;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        padding: 0.85rem 1.15rem;
+    }
+    details.scope-details > summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 0.95rem;
+        color: var(--text-primary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        user-select: none;
+    }
+    .scope-statement-list {
+        margin-top: 0.85rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.55rem;
+        list-style: none;
+        padding: 0;
+    }
+    .scope-statement-item {
+        padding: 0.55rem 0.75rem;
+        border-radius: 6px;
+        background: rgba(15, 23, 42, 0.55);
+        border-left: 3px solid var(--accent-primary);
         font-size: 0.9rem;
-        color: #99f6e4;
+        color: var(--text-primary);
+    }
+    .scope-statement-item.caution {
+        border-left-color: var(--accent-amber);
+        background: rgba(245, 158, 11, 0.08);
+    }
+
+    /* Unified 2-Column Concept Connections Panel */
+    .connections-columns {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        gap: 1.25rem;
+    }
+    .connection-card {
+        display: block;
+        background-color: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        padding: 0.85rem 1rem;
+        text-decoration: none;
+        color: var(--text-primary);
+        transition: all 0.15s ease;
+        margin-bottom: 0.65rem;
+    }
+    .connection-card:hover {
+        background-color: var(--bg-card-hover);
+        border-color: var(--accent-primary);
+    }
+    .connection-card.caution {
+        border-left: 3px solid var(--accent-amber);
+    }
+    .rel-pill {
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: rgba(20, 184, 166, 0.14);
+        color: #5eead4;
+        border: 1px solid rgba(20, 184, 166, 0.3);
+    }
+    .rel-pill.caution {
+        background: rgba(245, 158, 11, 0.16);
+        color: #fcd34d;
+        border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    /* Source Passage & Epistemic Grounding Modal */
+    .grounding-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(3, 7, 18, 0.75);
+        z-index: 200;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem;
+    }
+    .grounding-modal-backdrop.open { display: flex; }
+    .grounding-modal {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-highlight);
+        border-radius: var(--radius-lg);
+        max-width: 720px;
+        width: 100%;
+        max-height: 85vh;
+        overflow-y: auto;
+        padding: 1.5rem;
+        box-shadow: var(--shadow-lg);
     }
 
     /* Editor Controls */
@@ -200,6 +337,8 @@
                 {% if page.is_reference %}
                     {% if page.is_full_document %}
                     <span class="badge-tag" style="background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.4); color: #34d399; font-weight: 500;">🟢 Full Document in Library</span>
+                    {% elif page.pdf_missing %}
+                    <span class="badge-tag" style="background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-weight: 500;">⚠️ PDF File Missing on Disk</span>
                     {% else %}
                     <span class="badge-tag" style="background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.4); color: #fbbf24; font-weight: 500;">🟡 Cited Reference (Not Ingested)</span>
                     {% endif %}
@@ -207,7 +346,33 @@
                 {% if page.frontmatter.domain %}
                 <span class="badge-tag badge-domain">🏷️ {{ page.frontmatter.domain }}</span>
                 {% endif %}
+                {% if page.role_info and page.role_info.short_badge %}
+                <span class="badge-tag">{{ page.role_info.short_badge }}</span>
+                {% else %}
                 <span class="badge-tag">📄 {{ page.frontmatter.type|default:"concept"|title }}</span>
+                {% endif %}
+                {% if 'needs_citation' in page.issue_flags %}
+                <span class="badge-tag" style="background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.4); color: #fcd34d;">⚠️ Needs Citation</span>
+                {% endif %}
+                {% if page.frontmatter.focus_hint or page.source_document %}
+                <details class="origin-popover">
+                    <summary class="badge-tag" title="Where did this summary come from?">
+                        <span>ℹ️ Origin &amp; Scope</span>
+                    </summary>
+                    <div class="origin-popover-card">
+                        <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 0.35rem;">Extraction Provenance &amp; Scope</div>
+                        {% if page.frontmatter.focus_hint %}
+                        <div style="margin-bottom: 0.45rem;"><strong>Focus Hint:</strong> {{ page.frontmatter.focus_hint }}</div>
+                        {% endif %}
+                        {% if page.source_document %}
+                        <div><strong>Derived From:</strong> <a href="/wiki/{{ page.source_document.wiki_slug }}/" style="color: var(--link-color);">{{ page.source_document.title }}</a>{% if page.source_document.chunk_label %} ({{ page.source_document.chunk_label }}){% endif %}</div>
+                        {% endif %}
+                        <div style="margin-top: 0.45rem; font-size: 0.76rem; color: var(--text-muted);">
+                            Source Grounding: {% if page.is_grounded %}✅ Linked to verbatim RAGChunk{% else %}⚠️ Unlinked (use <em>Inspect Source Passage</em> below to verify){% endif %}
+                        </div>
+                    </div>
+                </details>
+                {% endif %}
                 {% if page.commit_sha %}
                 <span class="badge-tag">
                     Commit: <a href="{% url 'wiki:history' rel_path %}?sha={{ page.commit_sha }}" class="badge-sha">{{ page.commit_sha }}</a>
@@ -220,14 +385,25 @@
 
             <!-- Header Action Buttons -->
             <div class="page-actions" id="page-actions">
-                {% if page.pdf_url %}
-                <a href="{{ page.pdf_url }}" target="_blank" class="btn btn-secondary">
-                    <span>📄 View PDF</span>
-                </a>
-                {% elif page.is_reference and not page.is_full_document %}
-                <a href="/admin/background_resources/document/add/" target="_blank" class="btn btn-secondary" title="Upload the PDF to convert this into a full library document">
-                    <span>📥 Upload PDF</span>
-                </a>
+                {% if page.is_reference %}
+                    {% if page.pdf_url %}
+                    <a href="{{ page.pdf_url }}" target="_blank" class="btn btn-secondary">
+                        <span>📄 View PDF</span>
+                    </a>
+                    {% elif page.pdf_missing and page.document_id %}
+                    <a href="/admin/background_resources/document/{{ page.document_id }}/change/" target="_blank" class="btn btn-secondary" title="Re-upload or restore the missing PDF file in Admin">
+                        <span>📥 Restore Missing PDF</span>
+                    </a>
+                    {% elif not page.is_full_document %}
+                    <a href="/admin/background_resources/document/add/" target="_blank" class="btn btn-secondary" title="Upload the PDF to convert this into a full library document">
+                        <span>📥 Upload PDF</span>
+                    </a>
+                    {% endif %}
+                {% endif %}
+                {% if page.concept_id %}
+                <button type="button" id="btn-elaborate-concept" class="btn btn-secondary" title="Enrich thin narrative and distinguish against neighbor concepts">
+                    <span>✨ Elaborate &amp; Distinguish</span>
+                </button>
                 {% endif %}
                 <button id="btn-toggle-edit" class="btn btn-primary">
                     <span>✏️ Edit Page</span>
@@ -237,6 +413,7 @@
                 </a>
             </div>
         </div>
+        <div id="elaborate-status-banner" style="display:none; margin-top: 0.65rem; font-size: 0.84rem; padding: 0.5rem 0.85rem; border-radius: 6px; background: rgba(20, 184, 166, 0.12); border: 1px solid rgba(20, 184, 166, 0.35); color: #99f6e4;"></div>
 
         {% if page.clean_title and page.clean_title != page.title %}
         <div style="font-size: 1.35rem; font-weight: 600; color: var(--text-primary); margin-top: 0.75rem;">
@@ -244,8 +421,28 @@
         </div>
         {% endif %}
 
+        {% if page.source_document and not page.is_reference %}
+        <!-- Compact Source Document Card for Level-1 Chunk Concepts (Title + Parent Link, no Author/PDF clutter) -->
+        <div class="source-doc-strip">
+            <div>
+                <span style="color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; margin-right: 0.4rem;">📄 Source Document:</span>
+                <a href="/wiki/{{ page.source_document.wiki_slug }}/" style="color: var(--link-color); font-weight: 600; text-decoration: none;">
+                    {{ page.source_document.title }}
+                </a>
+                {% if page.source_document.chunk_label %}
+                <span class="badge-tag" style="margin-left: 0.4rem;">{{ page.source_document.chunk_label }}</span>
+                {% endif %}
+            </div>
+            {% if not page.source_document.pdf_exists %}
+            <span style="font-size: 0.76rem; color: var(--text-muted);" title="The original PDF file for this document is not currently present in media storage">
+                (Library PDF missing on disk)
+            </span>
+            {% endif %}
+        </div>
+        {% endif %}
+
         {% if page.is_reference %}
-        <!-- Literature Reference Details Card -->
+        <!-- Literature Reference Details Card (Actual Document / Reference Pages Only) -->
         <div style="background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1rem 1.25rem; margin-top: 1rem;">
             <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap;">
                 <div>
@@ -257,16 +454,10 @@
                     <div style="display: flex; gap: 1.5rem; color: var(--text-secondary); font-size: 0.85rem; flex-wrap: wrap;">
                         {% if page.year %}<span><strong>Year:</strong> {{ page.year }}</span>{% endif %}
                         {% if page.doi %}<span><strong>DOI:</strong> <a href="https://doi.org/{{ page.doi }}" target="_blank" style="color: var(--accent-teal);">{{ page.doi }}</a></span>{% endif %}
-                        <span><strong>Status:</strong> {% if page.is_full_document %}Full PDF Available{% else %}Known via Citations{% endif %}</span>
+                        <span><strong>Status:</strong> {% if page.is_full_document %}Full PDF Available{% elif page.pdf_missing %}PDF File Missing from Storage{% else %}Known via Citations{% endif %}</span>
                     </div>
                 </div>
             </div>
-        </div>
-        {% endif %}
-
-        {% if page.frontmatter.focus_hint %}
-        <div class="focus-hint-box">
-            <strong>🎯 Focus Hint:</strong> {{ page.frontmatter.focus_hint }}
         </div>
         {% endif %}
     </div>
@@ -284,23 +475,40 @@
             {% endif %}
         </div>
 
-        {% if page.frontmatter.claims %}
-        <div class="backlinks-section" style="margin-top: 2rem;">
-            <div class="backlinks-header" style="color: var(--accent-teal);">
-                <span>📌 Structured Claims ({{ page.frontmatter.claims|length }})</span>
-            </div>
-            <ul style="list-style: disc; padding-left: 1.5rem; color: var(--text-primary); display: flex; flex-direction: column; gap: 0.45rem;">
-                {% for claim in page.frontmatter.claims %}
-                <li style="font-size: 0.95rem;">
-                    {% if claim.subject or claim.predicate or claim.object %}
-                        <strong>{{ claim.subject }}</strong> <em>{{ claim.predicate }}</em> {{ claim.object }}
+        {% if page.relational_statements or page.concept_id %}
+        <!-- Collapsible Relational Scope Statements + Source Passage Popup Trigger -->
+        <details class="scope-details" {% if page.relational_statements %}open{% endif %}>
+            <summary>
+                <span>🧭 Concept Position &amp; Scope{% if page.relational_statements %} ({{ page.relational_statements|length }}){% endif %}</span>
+                {% if page.concept_id %}
+                <button type="button" id="btn-inspect-source-passage" class="btn btn-secondary" style="padding: 0.25rem 0.65rem; font-size: 0.78rem;" onclick="event.stopPropagation();">
+                    <span>📖 Inspect Source Passage</span>
+                </button>
+                {% endif %}
+            </summary>
+            {% if page.relational_statements %}
+            <ul class="scope-statement-list">
+                {% for st in page.relational_statements %}
+                <li class="scope-statement-item {% if st.is_caution %}caution{% endif %}">
+                    <strong>{{ st.subject }}</strong>
+                    <em style="color: var(--text-secondary); margin: 0 0.25rem;">{{ st.verb }}</em>
+                    {% if st.target_slug %}
+                        <a href="/wiki/{{ st.target_slug }}/" class="wiki-link">[[{{ st.target_title }}]]</a>
                     {% else %}
-                        {{ claim }}
+                        <span>{{ st.target_title }}</span>
+                    {% endif %}
+                    {% if st.detail %}
+                        <span style="color: var(--text-secondary); font-size: 0.86rem;"> &mdash; {{ st.detail }}</span>
                     {% endif %}
                 </li>
                 {% endfor %}
             </ul>
-        </div>
+            {% else %}
+            <div style="margin-top: 0.7rem; font-size: 0.85rem; color: var(--text-muted);">
+                No explicit scope or neighbor boundary statements recorded yet. Click <strong>✨ Elaborate &amp; Distinguish</strong> above to evaluate against neighboring concepts, or <strong>📖 Inspect Source Passage</strong> to verify source grounding.
+            </div>
+            {% endif %}
+        </details>
         {% endif %}
 
         <!-- Literature Citations Drawer (If Reference) -->
@@ -331,22 +539,70 @@
         </div>
         {% endif %}
 
-        <!-- Incoming Backlinks Panel -->
-        {% if page.backlinks %}
+        <!-- Unified Outgoing & Incoming Concept Connections Panel -->
+        {% if page.connections.outgoing or page.connections.incoming %}
         <div class="backlinks-section">
             <div class="backlinks-header">
-                <span>🔗 Incoming Concept Links ({{ page.backlinks|length }})</span>
+                <span>🔗 Concept Connections</span>
             </div>
-            <div class="backlinks-grid">
-                {% for b in page.backlinks %}
-                <a href="/wiki/{{ b.slug }}/" class="backlink-card">
-                    <div class="backlink-title">{{ b.title }}</div>
-                    <div class="backlink-snippet">{{ b.snippet }}</div>
-                </a>
-                {% endfor %}
+            <div class="connections-columns">
+                <!-- Outgoing Column -->
+                <div>
+                    <div style="font-size: 0.84rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.65rem;">
+                        &rarr; Outgoing ({{ page.connections.outgoing|length }})
+                    </div>
+                    {% for conn in page.connections.outgoing %}
+                    <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
+                            <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
+                            <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
+                        </div>
+                        <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
+                        {% if conn.justification %}
+                        <div class="backlink-snippet">{{ conn.justification }}</div>
+                        {% endif %}
+                    </a>
+                    {% empty %}
+                    <div style="font-size: 0.83rem; color: var(--text-muted); font-style: italic;">No outgoing concept links recorded.</div>
+                    {% endfor %}
+                </div>
+
+                <!-- Incoming Column -->
+                <div>
+                    <div style="font-size: 0.84rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.65rem;">
+                        &larr; Incoming ({{ page.connections.incoming|length }})
+                    </div>
+                    {% for conn in page.connections.incoming %}
+                    <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
+                            <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
+                            <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
+                        </div>
+                        <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
+                        {% if conn.justification %}
+                        <div class="backlink-snippet">{{ conn.justification }}</div>
+                        {% endif %}
+                    </a>
+                    {% empty %}
+                    <div style="font-size: 0.83rem; color: var(--text-muted); font-style: italic;">No incoming concept links recorded.</div>
+                    {% endfor %}
+                </div>
             </div>
         </div>
         {% endif %}
+    </div>
+
+    <!-- Source Passage & Epistemic Grounding Modal -->
+    <div id="source-grounding-modal" class="grounding-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="grounding-modal-title">
+        <div class="grounding-modal">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                <h3 id="grounding-modal-title" style="font-size: 1.15rem; font-weight: 700; margin: 0;">📖 Source Passage &amp; Grounding</h3>
+                <button type="button" id="btn-close-grounding-modal" class="btn btn-secondary" style="padding: 0.25rem 0.6rem;">✕</button>
+            </div>
+            <div id="grounding-modal-body" style="font-size: 0.9rem; color: var(--text-secondary);">
+                Loading source grounding status...
+            </div>
+        </div>
     </div>
 
     <!-- Edit Mode Container (Hidden by default) -->
@@ -588,6 +844,167 @@
         }
         const match = document.cookie.match(/csrftoken=([^;]+)/);
         return match ? match[1] : '';
+    }
+
+    function escapeHtml(str) {
+        const div = document.createElement('div');
+        div.textContent = str || '';
+        return div.innerHTML;
+    }
+
+    const pageSlug = "{{ slug|escapejs }}";
+
+    // On-demand Neighbor-Grounded Elaboration
+    const btnElaborate = document.getElementById('btn-elaborate-concept');
+    const elaborateBanner = document.getElementById('elaborate-status-banner');
+    if (btnElaborate && pageSlug) {
+        btnElaborate.addEventListener('click', async () => {
+            btnElaborate.disabled = true;
+            if (elaborateBanner) {
+                elaborateBanner.style.display = 'block';
+                elaborateBanner.textContent = '⏳ Queueing neighbor-grounded elaboration task...';
+            }
+            try {
+                const resp = await fetch(`/wiki/api/elaborate/${encodeURIComponent(pageSlug)}/`, {
+                    method: 'POST',
+                    headers: { 'X-CSRFToken': getCsrfToken() },
+                    credentials: 'same-origin',
+                });
+                const data = await resp.json();
+                if (elaborateBanner) {
+                    elaborateBanner.textContent = data.success
+                        ? `✅ ${data.message}`
+                        : `❌ ${data.error || 'Failed to queue elaboration.'}`;
+                }
+            } catch (err) {
+                if (elaborateBanner) elaborateBanner.textContent = '❌ Network error triggering elaboration.';
+                btnElaborate.disabled = false;
+            }
+        });
+    }
+
+    // Source Passage & Epistemic Grounding Inspector Modal
+    const btnInspectSource = document.getElementById('btn-inspect-source-passage');
+    const groundingModal = document.getElementById('source-grounding-modal');
+    const groundingBody = document.getElementById('grounding-modal-body');
+    const btnCloseGrounding = document.getElementById('btn-close-grounding-modal');
+
+    if (btnCloseGrounding && groundingModal) {
+        btnCloseGrounding.addEventListener('click', () => groundingModal.classList.remove('open'));
+        groundingModal.addEventListener('click', (e) => {
+            if (e.target === groundingModal) groundingModal.classList.remove('open');
+        });
+    }
+
+    async function sendGroundingDecision(action, chunkId = null) {
+        if (!pageSlug || !groundingBody) return;
+        if (action === 'delete' && !confirm('Delete this unverified concept entry from the knowledge graph and OKF workspace?')) {
+            return;
+        }
+        try {
+            const resp = await fetch(`/wiki/api/grounding/${encodeURIComponent(pageSlug)}/`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': getCsrfToken(),
+                },
+                credentials: 'same-origin',
+                body: JSON.stringify({ action: action, chunk_id: chunkId }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.success) {
+                alert(data.error || 'Action failed.');
+                return;
+            }
+            if (action === 'delete' && data.redirect_url) {
+                window.location.href = data.redirect_url;
+                return;
+            }
+            if (action === 'flag_citation' && data.restore_url) {
+                window.open(data.restore_url, '_blank');
+            }
+            window.location.reload();
+        } catch (err) {
+            alert('Network error executing grounding decision.');
+        }
+    }
+
+    if (btnInspectSource && groundingModal && groundingBody && pageSlug) {
+        btnInspectSource.addEventListener('click', async () => {
+            groundingModal.classList.add('open');
+            groundingBody.innerHTML = 'Inspecting source grounding in PostgreSQL...';
+            try {
+                const resp = await fetch(`/wiki/api/source-passage/${encodeURIComponent(pageSlug)}/`);
+                const data = await resp.json();
+                if (!resp.ok) {
+                    groundingBody.innerHTML = `<div style="color:#f87171;">${escapeHtml(data.status_message || 'Concept not found.')}</div>`;
+                    return;
+                }
+                if (data.is_grounded && data.grounded_chunk) {
+                    const ch = data.grounded_chunk;
+                    groundingBody.innerHTML = `
+                        <div style="padding:0.65rem 0.9rem; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.35); border-radius:6px; color:#6ee7b7; margin-bottom:1rem;">
+                            ✅ ${escapeHtml(data.status_message)}
+                        </div>
+                        <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.4rem;">
+                            <strong>Citation:</strong> ${escapeHtml(ch.citation)} ${ch.section ? '&bull; ' + escapeHtml(ch.section) : ''}
+                        </div>
+                        <pre style="white-space:pre-wrap; background:#030712; border:1px solid var(--border-color); border-radius:8px; padding:1rem; color:var(--text-primary); font-family:inherit; line-height:1.6;">${escapeHtml(ch.text_content)}</pre>
+                    `;
+                } else {
+                    const cand = data.candidate_chunk;
+                    const restoreUrl = data.restore_library_url || '/admin/background_resources/document/';
+                    let candHtml = '';
+                    if (cand) {
+                        candHtml = `
+                            <div style="margin-top:1rem; margin-bottom:1rem;">
+                                <div style="font-weight:600; color:var(--text-primary); margin-bottom:0.3rem;">
+                                    Closest Matching Indexed Passage (${escapeHtml(cand.match_basis)})
+                                </div>
+                                <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:0.4rem;">
+                                    Chunk <code>${escapeHtml(cand.chunk_id)}</code> &bull; ${escapeHtml(cand.citation)}
+                                </div>
+                                <pre style="white-space:pre-wrap; background:#030712; border:1px solid var(--border-color); border-radius:8px; padding:0.95rem; color:var(--text-primary); font-family:inherit; line-height:1.55; max-height:260px; overflow-y:auto;">${escapeHtml(cand.text_content)}</pre>
+                            </div>
+                        `;
+                    }
+                    groundingBody.innerHTML = `
+                        <div style="padding:0.75rem 1rem; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4); border-radius:6px; color:#fde68a;">
+                            ⚠️ <strong>Source Passage Link Missing:</strong> ${escapeHtml(data.status_message)}
+                        </div>
+                        ${candHtml}
+                        <div style="margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--border-color);">
+                            <div style="font-size:0.82rem; font-weight:600; color:var(--text-primary); margin-bottom:0.65rem;">
+                                Choose Epistemic Disposition:
+                            </div>
+                            <div style="display:flex; flex-wrap:wrap; gap:0.65rem;">
+                                ${cand ? `<button type="button" id="btn-ground-accept" class="btn btn-primary">✅ Re-ground on this Passage</button>` : ''}
+                                <button type="button" id="btn-ground-suspend" class="btn btn-secondary" title="Flag as Needs Citation and open Document Library (${escapeHtml(restoreUrl)})">
+                                    ⏸️ Suspend &amp; Restore Source Document
+                                </button>
+                                <button type="button" id="btn-ground-delete" class="btn btn-secondary" style="border-color:rgba(244,63,94,0.5); color:#fda4af;">
+                                    🗑️ Delete Unverified Entry
+                                </button>
+                            </div>
+                        </div>
+                    `;
+                    const btnAccept = document.getElementById('btn-ground-accept');
+                    if (btnAccept && cand) {
+                        btnAccept.addEventListener('click', () => sendGroundingDecision('reground', cand.chunk_id));
+                    }
+                    const btnSuspend = document.getElementById('btn-ground-suspend');
+                    if (btnSuspend) {
+                        btnSuspend.addEventListener('click', () => sendGroundingDecision('flag_citation'));
+                    }
+                    const btnDelete = document.getElementById('btn-ground-delete');
+                    if (btnDelete) {
+                        btnDelete.addEventListener('click', () => sendGroundingDecision('delete'));
+                    }
+                }
+            } catch (err) {
+                groundingBody.innerHTML = '<div style="color:#f87171;">Failed to inspect source grounding.</div>';
+            }
+        });
     }
 </script>
 {% endblock %}
