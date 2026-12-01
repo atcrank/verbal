@@ -616,3 +616,103 @@ class GripsCorpusDigestionIntegrationTests(TestCase):
         self.assertIn("No chunks could be made or found", result)
 
 
+class WikiRestrictedAndSymlinkResilienceTests(TestCase):
+    """
+    Regression tests ensuring /wiki/ and sub-pages render HTTP 200 cleanly on
+    Restricted-mode deployments where workspaces/grips_okf does not exist yet
+    or workspaces is symlinked to /srv/reason/shared/workspaces.
+    """
+
+    def setUp(self):
+        from grips.models import ConceptNode, Domain, KnowledgeEdge
+
+        self.domain = Domain.objects.create(name="Causal Systems", description="Causal modeling")
+        self.node_a = ConceptNode.objects.create(
+            domain=self.domain,
+            slug="structural-counterfactuals",
+            title="Structural Counterfactuals",
+            focus_hint="Interventional semantics",
+            narrative_content="Counterfactuals evaluate structural equations under hypothetical interventions.",
+            structured_claims=["Interventions sever incoming structural arrows."],
+        )
+        self.node_b = ConceptNode.objects.create(
+            domain=self.domain,
+            slug="backdoor-adjustment",
+            title="Backdoor Adjustment",
+            narrative_content="Blocks non-causal confounding paths.",
+        )
+        KnowledgeEdge.objects.create(
+            source=self.node_a,
+            target=self.node_b,
+            relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+            justification="Adjustment identifies interventional distributions.",
+        )
+
+    def test_wiki_index_and_page_render_200_when_grips_okf_missing_in_restricted_mode(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_wiki_root = Path(tmpdir) / "nonexistent_workspaces" / "grips_okf"
+            with self.settings(
+                VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
+                ALLOW_MODEL_CODE_EXECUTION=False,
+                ALLOW_AGENT_SELF_MODIFICATION=False,
+            ), patch("grips.wiki_service.get_wiki_root", return_value=missing_wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=missing_wiki_root):
+                idx_res = self.client.get("/wiki/")
+                self.assertEqual(idx_res.status_code, 200)
+                idx_html = idx_res.content.decode("utf-8")
+                self.assertIn("Causal Systems", idx_html)
+                self.assertIn("Structural Counterfactuals", idx_html)
+                # Read-only GET must never create workspaces/grips_okf on disk
+                self.assertFalse(missing_wiki_root.exists())
+
+                page_res = self.client.get("/wiki/structural-counterfactuals/")
+                self.assertEqual(page_res.status_code, 200)
+                page_html = page_res.content.decode("utf-8")
+                self.assertIn("Structural Counterfactuals", page_html)
+                self.assertIn("Counterfactuals evaluate structural equations", page_html)
+                self.assertIn("backdoor-adjustment", page_html)
+
+                act_res = self.client.get("/wiki/activity/")
+                self.assertEqual(act_res.status_code, 200)
+
+                search_res = self.client.get("/wiki/api/live-search/?q=counterfactual")
+                self.assertEqual(search_res.status_code, 200)
+                body = b"".join(search_res.streaming_content).decode("utf-8")
+                self.assertIn("Structural Counterfactuals", body)
+
+    def test_wiki_views_resolve_symlinked_workspaces_without_subpath_value_error(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            shared_wiki = base / "shared" / "workspaces" / "grips_okf"
+            concept_dir = shared_wiki / "concepts" / "energy-grids" / "abstract"
+            concept_dir.mkdir(parents=True, exist_ok=True)
+            (concept_dir / "dispatch-equilibrium.md").write_text(
+                "---\ntitle: Dispatch Equilibrium\nslug: dispatch-equilibrium\ndomain: Energy Grids\n---\n\n# Dispatch Equilibrium\n\nLocational marginal pricing balances supply and demand.\n",
+                encoding="utf-8",
+            )
+
+            app_dir = base / "app"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            (app_dir / "workspaces").symlink_to(base / "shared" / "workspaces")
+            symlinked_wiki_root = app_dir / "workspaces" / "grips_okf"
+
+            with patch("grips.wiki_service.get_wiki_root", return_value=symlinked_wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=symlinked_wiki_root):
+                idx_res = self.client.get("/wiki/")
+                self.assertEqual(idx_res.status_code, 200)
+                self.assertIn("Dispatch Equilibrium", idx_res.content.decode("utf-8"))
+
+                page_res = self.client.get("/wiki/dispatch-equilibrium/")
+                self.assertEqual(page_res.status_code, 200)
+                self.assertIn("Locational marginal pricing", page_res.content.decode("utf-8"))
+
+
+

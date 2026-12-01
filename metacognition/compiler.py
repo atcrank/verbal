@@ -1322,7 +1322,28 @@ def _make_eval_node(step: ReasoningStep, root_mapping: Dict[int, int]):
                     m_copy.content = str(m_copy.content).split("Working Context (Prior Blueprint Conclusions):")[0].strip()
                 messages.append(m_copy)
                 
-            eval_sys = SystemMessage(content=f"Evaluate the conversation state and the latest assistant response (and tool execution result if any) against the following criteria: {step.evaluation_criteria}\nDO NOT copy past evaluation results; you must evaluate the CURRENT assistant response.")
+            eval_prompt = (
+                f"Evaluate the conversation state and the latest assistant response (and tool execution result if any) "
+                f"against the following criteria: {step.evaluation_criteria}\n"
+                f"DO NOT copy past evaluation results; evaluate the current turn (the latest user message, tool execution "
+                f"results, and current assistant response) strictly against the criteria above."
+            )
+            if getattr(step, "include_state_tree", True):
+                try:
+                    from llm_api.models import Conversation
+                    from llm_api.state_tree import format_focal_state_tree
+                    active_tree = state.get("state_tree")
+                    if not active_tree and state.get("conversation_id"):
+                        conv = Conversation.objects.filter(id=state["conversation_id"]).first()
+                        active_tree = conv.state_tree if conv else None
+                    if active_tree:
+                        formatted_tree = format_focal_state_tree(active_tree) or _format_state_tree(active_tree)
+                        if formatted_tree:
+                            eval_prompt += f"\n\n{formatted_tree}"
+                except Exception:
+                    pass
+
+            eval_sys = SystemMessage(content=eval_prompt)
             eval_messages = [eval_sys] + messages
             
             def _map_role(m_type: str) -> str:
@@ -1370,7 +1391,7 @@ def _make_eval_node(step: ReasoningStep, root_mapping: Dict[int, int]):
         if route_to == "FAILURE" and step.on_failure_step and root_mapping.get(step.on_failure_step.id) == root_mapping.get(step.id):
             if not step.blueprint.is_autonomous:
                 route_to = "USER_INPUT_REQUIRED"
-                resume_to = f"step_{root_mapping.get(step.id)}"
+                resume_to = f"step_{root_mapping.get(step.id)}_action"
         
         updates = {
             "route_to": route_to,
@@ -1491,5 +1512,4 @@ def compile_graph_from_blueprint(blueprint: CognitiveBlueprint) -> CompiledState
     # Compile with Django Checkpointer
     checkpointer = DjangoCheckpointer()
     graph = builder.compile(checkpointer=checkpointer, interrupt_before=["interrupt_node"])
-    
     return graph

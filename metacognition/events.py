@@ -65,7 +65,7 @@ def clear_cancellation_flag(run_id: str) -> None:
     clear_runtime_flag(get_cancel_key(run_id))
 
 
-async def subscribe_blueprint_events(run_id: str) -> AsyncGenerator[Dict[str, Any], None]:
+async def subscribe_blueprint_events(run_id: str, timeout: float = 600.0) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Async generator subscribing to the PostgreSQL event channel for run_id
     and yielding parsed event dictionaries.
@@ -74,11 +74,11 @@ async def subscribe_blueprint_events(run_id: str) -> AsyncGenerator[Dict[str, An
         return
 
     channel_name = get_event_channel(run_id)
-    async for event in subscribe_pg_events_async(channel_name):
+    async for event in subscribe_pg_events_async(channel_name, timeout=timeout):
         yield event
 
 
-def subscribe_blueprint_events_sync(run_id: str, timeout: float = 30.0) -> Generator[Dict[str, Any], None, None]:
+def subscribe_blueprint_events_sync(run_id: str, timeout: float = 600.0) -> Generator[Dict[str, Any], None, None]:
     """
     Synchronous generator subscribing to the PostgreSQL event channel for run_id
     and yielding parsed event dictionaries.

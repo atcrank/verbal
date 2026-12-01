@@ -10,7 +10,7 @@
     </div>
 </div>
 
-{% if log.generated_response %}
+{% if log.generated_response or log.html_response %}
 <div class="chat-message ai" id="message-log-{{ log.id }}">
     <div class="bubble">
         {% if log.visualizer_html %}

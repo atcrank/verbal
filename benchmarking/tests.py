@@ -34,6 +34,7 @@ TEST_VECTOR_STORE = TEST_BASE_DIR / "vector_store"
 TEST_CHUNK_STORE = TEST_BASE_DIR / "chunk_store"
 TEST_FILES_DIR = TEST_BASE_DIR / "files"
 
+@tag("e2e")
 class BenchmarkingIntegrationTests(TestCase):
     """
     Integration tests for the Benchmarking and Science tools.
@@ -1924,6 +1925,30 @@ class CognitiveBlueprintBenchmarkingTests(TestCase):
         strategies = [e.configuration.get("rag_strategy") for e in exps]
         self.assertIn("none", strategies)
         self.assertIn("grobid", strategies)
+
+
+class ScenarioGroupAdminTests(TestCase):
+    """
+    Regression tests for /admin/benchmarking/scenariogroup/ ensuring admin action
+    descriptions with literal '%' characters are escaped as '%%' for Django's
+    ModelAdmin._get_choice_description (% model_format_dict) formatting.
+    """
+
+    def test_scenariogroup_changelist_renders_escaped_percent_action_descriptions(self):
+        admin_user = User.objects.create_superuser(
+            username="scenariogroup_admin",
+            email="admin@verbal.local",
+            password="password123",
+        )
+        ScenarioGroup.objects.create(name="Causal Benchmark Suite")
+        self.client.force_login(admin_user)
+
+        response = self.client.get("/admin/benchmarking/scenariogroup/")
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode("utf-8")
+        self.assertIn("85% Train / 15% Val", html)
+        self.assertIn("100% Train", html)
+
 
 
 

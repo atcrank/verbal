@@ -39,10 +39,9 @@ def stream_broadcasts(request):
             payload = current if current else {"active": False}
             yield f"data: {json.dumps(payload)}\n\n"
 
-    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    from metacognition.datastar import DatastarSSE
+
+    return DatastarSSE.streaming_response(request, event_stream)
 
 
 

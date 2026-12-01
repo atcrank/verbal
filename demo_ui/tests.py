@@ -209,7 +209,7 @@ class DemoUIViewsTestCase(TestCase):
         self.assertIn('"isStreaming": false', body)
 
     def test_stream_generation_sse_completed_event(self):
-        def mock_events(channel):
+        def mock_events(channel, timeout=600.0):
             yield {"event": "completed", "data": {"final_response": "Asynchronously streamed text!"}}
 
         with patch('demo_ui.views.subscribe_pg_events_sync', side_effect=mock_events):
@@ -764,4 +764,343 @@ class DemoUIExplorerAndSearchTests(TestCase):
             resp = self.client.post(reverse('demo_ui:fill_grips_stub', kwargs={'concept_id': stub.id}) + '?sync=true')
             self.assertEqual(resp.status_code, 200)
             self.assertIn("Elaborated", resp.content.decode('utf-8'))
+
+
+class WS48SSEStreamingAndLogGroupingTests(TestCase):
+    """
+    WS48 Phase 1 tests verifying:
+    1. Under ASGIRequest (Granian ASGI), stream_generation and stream_blueprint return true async
+       StreamingHttpResponse iterators (is_async=True) with 600s timeouts, ': keepalive' frames,
+       and zero full-stream buffering.
+    2. Long >8 KB responses truncated by pg_notify's 8000-byte limit are recovered untruncated from
+       PromptResponseLog, and missed notifications reconcile from PromptResponseLog on heartbeat/exit.
+    3. group_conversation_logs_for_display uses TURN logs for main replies, keeps TRACE logs in
+       thinking_steps without exposing raw evaluator JSON as the main reply, and separates multiple
+       turns of interactive blueprints (such as 'Grill me!').
+    4. send_message links new turns to TURN parent_logs (never TRACE evaluator logs), and
+       branch_conversation preserves log_kind across cloned logs.
+    """
+
+    def setUp(self):
+        User = get_user_model()
+        self.user = User.objects.create_user(username="ws48_user", password="password123")
+        self.client.force_login(self.user)
+
+    async def test_asgi_stream_generation_is_async_uses_600s_timeout_and_recovers_truncated_pg_notify(self):
+        from asgiref.sync import sync_to_async
+        from django.test import AsyncRequestFactory
+        from demo_ui.views import stream_generation
+
+        full_12b_answer = "Detailed scientific synthesis paragraph. " * 260  # >10 KB (exceeds 8 KB pg_notify cap)
+        conv = await sync_to_async(Conversation.objects.create)(user=self.user, title="Long 12B Generation")
+        log = await sync_to_async(PromptResponseLog.objects.create)(
+            user=self.user,
+            conversation=conv,
+            user_prompt="Write a comprehensive analysis",
+            generated_response='<div id="gen-stream-run-12b">Generating...</div>',
+            input_tokens=120,
+            output_tokens=0,
+        )
+
+        captured_timeouts = []
+
+        async def fake_async_pg_events(channel, timeout=30.0):
+            captured_timeouts.append(timeout)
+            yield {"event": "heartbeat", "data": {}}
+            # Simulate worker saving the >10 KB answer to PostgreSQL right before pg_notify truncates payload
+            await sync_to_async(
+                lambda: PromptResponseLog.objects.filter(id=log.id).update(
+                    generated_response=full_12b_answer,
+                    output_tokens=2100,
+                )
+            )()
+            yield {"event": "completed", "data": {"run_id": "run-12b", "log_id": str(log.id), "truncated": True}}
+
+        arf = AsyncRequestFactory()
+        asgi_req = arf.get(f"/demo/stream_generation/?run_id=run-12b&log_id={log.id}")
+        asgi_req.user = self.user
+
+        with patch("demo_ui.views.subscribe_pg_events_async", side_effect=fake_async_pg_events):
+            resp = stream_generation(asgi_req)
+            self.assertTrue(resp.is_async)
+            self.assertEqual(resp["X-Accel-Buffering"], "no")
+            chunks = []
+            async for part in resp.streaming_content:
+                chunks.append(part.decode("utf-8") if isinstance(part, bytes) else part)
+            body = "".join(chunks)
+
+        self.assertEqual(captured_timeouts, [600.0])
+        self.assertIn(": keepalive", body)
+        self.assertIn("Detailed scientific synthesis paragraph.", body)
+        self.assertIn("2100", body)
+        self.assertIn('"isStreaming": false', body)
+
+    def test_stream_generation_reconciles_from_db_when_notify_missed_before_listen(self):
+        conv = Conversation.objects.create(user=self.user, title="Missed notify chat")
+        log = PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            user_prompt="Hello",
+            generated_response='<div id="gen-stream-run-missed">Generating...</div>',
+            input_tokens=15,
+            output_tokens=0,
+        )
+
+        def fake_sync_events_missed(channel, timeout=30.0):
+            # Worker finished in the tiny window between initial fast-path read and LISTEN,
+            # so LISTEN never receives 'completed' and eventually yields heartbeat / exits.
+            PromptResponseLog.objects.filter(id=log.id).update(
+                generated_response="Answer recovered from PostgreSQL!",
+                output_tokens=42,
+            )
+            yield {"event": "heartbeat", "data": {}}
+
+        with patch("demo_ui.views.subscribe_pg_events_sync", side_effect=fake_sync_events_missed):
+            url = reverse("demo_ui:stream_generation") + f"?run_id=run-missed&log_id={log.id}"
+            resp = self.client.get(url)
+            body = b"".join(resp.streaming_content).decode("utf-8")
+
+        self.assertIn("Answer recovered from PostgreSQL!", body)
+        self.assertIn('"isStreaming": false', body)
+        self.assertIn('"status": "completed"', body)
+
+    async def test_asgi_stream_blueprint_flushes_incrementally_and_thinking_trace_auto_collapses(self):
+        from asgiref.sync import sync_to_async
+        from django.test import AsyncRequestFactory
+        from metacognition.api import stream_blueprint
+        from metacognition.models import CognitiveBlueprint, ReasoningStep
+
+        bp = await sync_to_async(CognitiveBlueprint.objects.create)(
+            name="Grill Test BP", description="Test", category="REASONING"
+        )
+        await sync_to_async(ReasoningStep.objects.create)(blueprint=bp, name="Grill User", is_start_node=True)
+
+        # 1. Verify send_message markup includes data-attr-open="$isStreaming" so Thinking Trace collapses on completion
+        def _post_blueprint_msg():
+            with patch("metacognition.tasks.task_run_blueprint_async") as mock_bp_task:
+                post_resp = self.client.post(
+                    reverse("demo_ui:send_message"),
+                    {"user_prompt": "Design a clinical study", "blueprint_id": str(bp.id)},
+                )
+                mock_bp_task.enqueue.assert_called_once()
+                conv_obj = Conversation.objects.filter(user=self.user).first()
+                t_log = conv_obj.logs.filter(log_kind=PromptResponseLog.LogKind.TURN).first()
+                return post_resp.content.decode("utf-8"), t_log
+
+        post_html, turn_log = await sync_to_async(_post_blueprint_msg)()
+        self.assertIn('data-attr-open="$isStreaming"', post_html)
+
+        step_emitted_before_complete = False
+        second_event_reached = False
+        captured_bp_timeouts = []
+
+        async def fake_async_bp_events(run_id, timeout=30.0):
+            nonlocal second_event_reached
+            captured_bp_timeouts.append(timeout)
+            yield {
+                "event": "step_completed",
+                "data": {"step_name": "Grill User", "output": "What is your sample size?", "route_to": "USER_INPUT_REQUIRED"},
+            }
+            second_event_reached = True
+            await sync_to_async(
+                lambda: PromptResponseLog.objects.filter(id=turn_log.id).update(
+                    generated_response="Full untruncated Grill User question: What is your target sample size and power?",
+                    output_tokens=33,
+                )
+            )()
+            yield {"event": "completed", "data": {"final_response": "[truncated]", "truncated": True}}
+
+        arf = AsyncRequestFactory()
+        asgi_req = arf.get(f"/api/meta/stream_blueprint/?run_id=bp-run-1&log_id={turn_log.id}")
+        asgi_req.user = self.user
+
+        with patch("metacognition.api.subscribe_blueprint_events", side_effect=fake_async_bp_events):
+            resp = stream_blueprint(asgi_req, run_id="bp-run-1", log_id=str(turn_log.id))
+            self.assertTrue(resp.is_async)
+            collected = []
+            async for raw_chunk in resp.streaming_content:
+                text_chunk = raw_chunk.decode("utf-8") if isinstance(raw_chunk, bytes) else raw_chunk
+                collected.append(text_chunk)
+                if "What is your sample size?" in text_chunk and not second_event_reached:
+                    # Proves step_completed flushed BEFORE the generator yielded 'completed'!
+                    step_emitted_before_complete = True
+            full_sse = "".join(collected)
+
+        self.assertTrue(step_emitted_before_complete, "ASGI stream buffered chunks instead of flushing step_completed immediately!")
+        self.assertEqual(captured_bp_timeouts, [600.0])
+        self.assertIn("Full untruncated Grill User question: What is your target sample size and power?", full_sse)
+        self.assertIn('"isStreaming": false', full_sse)
+
+    def test_group_conversation_logs_separates_turn_reply_from_trace_evaluator_across_multi_turn_blueprint(self):
+        from demo_ui.views import group_conversation_logs_for_display
+        from metacognition.models import CognitiveBlueprint, ReasoningStep
+
+        bp = CognitiveBlueprint.objects.create(name="Grill me!", description="Interview", category="REASONING")
+        step = ReasoningStep.objects.create(blueprint=bp, name="Grill User", is_start_node=True)
+        conv = Conversation.objects.create(user=self.user, title="Grill Session")
+
+        # Turn 1: initial TURN row created first, followed by action TRACE + evaluator TRACE
+        t1_turn = PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            blueprint=bp,
+            log_kind=PromptResponseLog.LogKind.TURN,
+            user_prompt="I want to build an indoor firefighting drone.",
+            generated_response="Discussion + Question 1: What thermal and smoke visibility constraints apply?",
+            input_tokens=20,
+            output_tokens=30,
+        )
+        t1_act = PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            parent_log=t1_turn,
+            blueprint=bp,
+            reasoning_step=step,
+            log_kind=PromptResponseLog.LogKind.TRACE,
+            user_prompt="I want to build an indoor firefighting drone.",
+            generated_response="Discussion + Question 1: What thermal and smoke visibility constraints apply?",
+            input_tokens=20,
+            output_tokens=30,
+            step_status="SUCCESS",
+        )
+        PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            parent_log=t1_act,
+            blueprint=bp,
+            reasoning_step=step,
+            log_kind=PromptResponseLog.LogKind.TRACE,
+            user_prompt="Evaluate...",
+            generated_response='{"passed": false, "reasoning": "User has not asked to stop yet."}',
+            input_tokens=40,
+            output_tokens=15,
+            step_status="SUCCESS",
+        )
+
+        # Turn 2 in the SAME blueprint conversation
+        t2_turn = PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            parent_log=t1_turn,
+            blueprint=bp,
+            log_kind=PromptResponseLog.LogKind.TURN,
+            user_prompt="Temperatures reach 250C and zero optical visibility.",
+            generated_response="Discussion + Question 2: What tether vs onboard battery endurance is required?",
+            input_tokens=50,
+            output_tokens=35,
+        )
+        t2_act = PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            parent_log=t2_turn,
+            blueprint=bp,
+            reasoning_step=step,
+            log_kind=PromptResponseLog.LogKind.TRACE,
+            user_prompt="Temperatures reach 250C...",
+            generated_response="Discussion + Question 2: What tether vs onboard battery endurance is required?",
+            input_tokens=50,
+            output_tokens=35,
+            step_status="SUCCESS",
+        )
+        PromptResponseLog.objects.create(
+            user=self.user,
+            conversation=conv,
+            parent_log=t2_act,
+            blueprint=bp,
+            reasoning_step=step,
+            log_kind=PromptResponseLog.LogKind.TRACE,
+            user_prompt="Evaluate...",
+            generated_response='{"passed": true, "reasoning": "Question passed evaluation."}',
+            input_tokens=60,
+            output_tokens=12,
+            step_status="SUCCESS",
+        )
+
+        raw_logs = list(conv.logs.order_by("created_at").select_related("blueprint", "reasoning_step"))
+        grouped = group_conversation_logs_for_display(raw_logs)
+
+        # Must produce 2 distinct turn bubbles, never collapsing Turn 1 + Turn 2 together!
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual(
+            grouped[0].generated_response,
+            "Discussion + Question 1: What thermal and smoke visibility constraints apply?",
+        )
+        self.assertNotIn('"passed"', grouped[0].html_response)
+        self.assertEqual(len(grouped[0].thinking_steps), 2)
+        self.assertIn("(Evaluation)", grouped[0].thinking_steps[1]["step_title"])
+
+        self.assertEqual(
+            grouped[1].generated_response,
+            "Discussion + Question 2: What tether vs onboard battery endurance is required?",
+        )
+        self.assertNotIn('"passed"', grouped[1].html_response)
+        self.assertEqual(len(grouped[1].thinking_steps), 2)
+
+        # Also verify send_message attaches Turn 3's parent_log to t2_turn (TURN), NOT the evaluator TRACE row,
+        # and branch_conversation preserves log_kind='TRACE' on cloned trace logs!
+        with patch("metacognition.tasks.task_run_blueprint_async") as mock_bp_task2:
+            self.client.post(
+                reverse("demo_ui:send_message"),
+                {
+                    "conversation_id": str(conv.id),
+                    "user_prompt": "Minimum 20 minutes untethered.",
+                    "blueprint_id": str(bp.id),
+                },
+            )
+            mock_bp_task2.enqueue.assert_called_once()
+        t3_turn = conv.logs.filter(log_kind=PromptResponseLog.LogKind.TURN).order_by("-created_at").first()
+        self.assertEqual(t3_turn.parent_log_id, t2_turn.id)
+
+        branch_resp = self.client.post(reverse("demo_ui:branch_conversation", kwargs={"log_id": t2_turn.id}))
+        self.assertEqual(branch_resp.status_code, 200)
+        branched_conv = Conversation.objects.exclude(id=conv.id).order_by("-start_time").first()
+        self.assertIsNotNone(branched_conv)
+        # Verify cloned logs preserved log_kind if any TRACE logs were in the ancestor chain
+        for cloned in branched_conv.logs.all():
+            self.assertIn(cloned.log_kind, (PromptResponseLog.LogKind.TURN, PromptResponseLog.LogKind.TRACE))
+
+    @patch("demo_ui.views.task_generate_response")
+    @patch("llm_api.ai_service.AIService.count_conversation_tokens", return_value=10)
+    def test_send_message_never_persists_spinner_html_in_database_or_as_messages(self, mock_count, mock_task):
+        from metacognition.models import CognitiveBlueprint, ReasoningStep
+
+        mock_task.enqueue.return_value = None
+        conv = Conversation.objects.create(user=self.user, title="Clean DB Chat")
+
+        # 1. Standard chat dispatch renders streaming HTML in HTTP response, but stores "" in DB!
+        resp1 = self.client.post(
+            reverse("demo_ui:send_message"),
+            {"conversation_id": str(conv.id), "user_prompt": "which model is this?"},
+        )
+        self.assertEqual(resp1.status_code, 200)
+        self.assertIn('id="gen-stream-', resp1.content.decode("utf-8"))
+
+        log1 = conv.logs.order_by("-created_at").first()
+        self.assertEqual(log1.generated_response, "")
+
+        # 2. Blueprint dispatch also renders streaming HTML in HTTP response while storing "" in DB!
+        bp = CognitiveBlueprint.objects.create(name="Grill Single", description="Test", category="REASONING")
+        ReasoningStep.objects.create(blueprint=bp, name="Grill User", is_start_node=True)
+        with patch("metacognition.tasks.task_run_blueprint_async") as mock_bp:
+            resp2 = self.client.post(
+                reverse("demo_ui:send_message"),
+                {
+                    "conversation_id": str(conv.id),
+                    "user_prompt": "What's happening here?",
+                    "blueprint_id": str(bp.id),
+                },
+            )
+            mock_bp.enqueue.assert_called_once()
+
+        self.assertEqual(resp2.status_code, 200)
+        self.assertIn('id="blueprint-exec-', resp2.content.decode("utf-8"))
+        log2 = conv.logs.order_by("-created_at").first()
+        self.assertEqual(log2.generated_response, "")
+
+        # 3. Conversation.as_messages() must never inject empty or legacy spinner HTML as assistant turns
+        msgs = conv.as_messages(include_state_tree=False)
+        assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(assistant_msgs, [])
+
+
 

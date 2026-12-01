@@ -14,25 +14,110 @@ from metacognition.governance import evaluate_blueprint_governance
 from llm_api.apps import service_registry
 from grips.models import ConceptNode, Domain, KnowledgeEdge
 from llm_api.tasks import task_generate_response
-from verbal_tasks.postgres_events import subscribe_pg_events_sync
+from verbal_tasks.postgres_events import subscribe_pg_events_async, subscribe_pg_events_sync
 
 try:
     import markdown
 except ImportError:
     markdown = None
 
+def _build_blueprint_streaming_markup(
+    run_id: str,
+    log_id,
+    status_badge: str = "Dispatched",
+    status_text: str = "Executing cognitive blueprint asynchronously...",
+) -> str:
+    return f"""<div id="blueprint-exec-{run_id}" data-signals="{{isStreaming: true}}" data-on-load="@get('/api/meta/stream_blueprint/?run_id={run_id}&log_id={log_id}')">
+<div id="blueprint-visualizer" class="blueprint-visualizer"></div>
+<div id="blueprint-status" class="agent-step active">
+    <span class="badge">{status_badge}</span>
+    <strong>{status_text}</strong>
+</div>
+<div id="tool-approval-container"></div>
+<details id="blueprint-thinking-trace" class="blueprint-thinking-trace" data-attr-open="$isStreaming" open>
+    <summary class="thinking-trace-summary" id="thinking-trace-summary">💭 Thinking Trace (0 steps)</summary>
+    <div id="monologue-stream" class="thinking-trace-content"></div>
+</details>
+<div id="blueprint-final-response" class="blueprint-final-response"></div>
+</div>"""
+
+
+def _build_generation_streaming_markup(
+    run_id: str,
+    log_id,
+    status_badge: str = "Generating",
+    status_text: str = "Generating response...",
+) -> str:
+    return (
+        f'<div id="gen-stream-{run_id}" data-signals="{{isStreaming: true}}" '
+        f'data-on-load="@get(\'/demo/stream_generation/?run_id={run_id}&log_id={log_id}\')">'
+        '<div class="agent-step active">'
+        f'<span class="badge">{status_badge}</span>'
+        f'<strong>{status_text}</strong>'
+        '</div>'
+        '</div>'
+    )
+
+
+def _resolve_pending_stream_markup(log) -> str | None:
+    """
+    Returns transient streaming HTML for an in-flight or queued `PromptResponseLog`
+    without ever persisting UI HTML into `log.generated_response`.
+    """
+    transient = getattr(log, "_streaming_markup", None)
+    if transient:
+        return transient
+
+    if str(log.generated_response or "").strip():
+        return None
+
+    try:
+        from django.db.models import Q
+        from verbal_tasks.models import TaskRecord, TaskRecordStatus
+
+        log_id_str = str(log.id)
+        task = (
+            TaskRecord.objects.filter(
+                Q(kwargs_json__log_id=log_id_str) | Q(kwargs_json__initial_log_id=log_id_str)
+            )
+            .order_by("-enqueued_at")
+            .first()
+        )
+        if task:
+            run_id = str((task.kwargs_json or {}).get("run_id") or log_id_str)
+            if task.status == TaskRecordStatus.RUNNING:
+                if log.blueprint_id:
+                    return _build_blueprint_streaming_markup(run_id, log.id)
+                return _build_generation_streaming_markup(run_id, log.id)
+            if task.status == TaskRecordStatus.READY:
+                msg = "Task queued in database — waiting for background task worker (run ./start_background_services.sh)..."
+                if log.blueprint_id:
+                    return _build_blueprint_streaming_markup(run_id, log.id, status_badge="Queued", status_text=msg)
+                return _build_generation_streaming_markup(run_id, log.id, status_badge="Queued", status_text=msg)
+    except Exception:
+        pass
+    return None
+
+
 def _prepare_log_for_display(log):
     """Helper to cleanly format AI responses and User Prompts for HTML rendering."""
-    # 1. Format AI Response (Auto-detect raw JSON)
+    # 1. Format AI Response (Auto-detect raw JSON or transient streaming markup)
     ai_text = str(log.generated_response or "").strip()
-    if (ai_text.startswith('{') and ai_text.endswith('}')) or (ai_text.startswith('[') and ai_text.endswith(']')):
+    pending_markup = _resolve_pending_stream_markup(log) if not ai_text else None
+    if pending_markup:
+        log.html_response = mark_safe(pending_markup)
+    elif (ai_text.startswith('{') and ai_text.endswith('}')) or (ai_text.startswith('[') and ai_text.endswith(']')):
         try:
             parsed = json.loads(ai_text)
             ai_text = f"```json\n{json.dumps(parsed, indent=2)}\n```"
         except Exception:
             pass
-                
-    if ai_text.startswith(('<div id="blueprint-exec-', '<div id="gen-stream-')):
+        if markdown:
+            log.html_response = mark_safe(markdown.markdown(ai_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists']))
+        else:
+            from django.utils.html import linebreaks
+            log.html_response = linebreaks(ai_text)
+    elif ai_text.startswith(('<div id="blueprint-exec-', '<div id="gen-stream-')):
         log.html_response = mark_safe(ai_text)
     elif markdown:
         log.html_response = mark_safe(markdown.markdown(ai_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists']))
@@ -53,11 +138,52 @@ def _prepare_log_for_display(log):
     return log
 
 
+def _format_trace_step_entry(step_idx: int, s_log) -> tuple[dict, str, bool]:
+    """
+    Formats an intermediate blueprint TRACE (or legacy step) log into a display dictionary,
+    converting raw EvaluationResult JSON (`{"passed": ..., "reasoning": ...}`) into clean prose.
+    Returns `(step_dict, base_step_name, is_failed)`.
+    """
+    base_name = s_log.reasoning_step.name if s_log.reasoning_step else f"Step {step_idx}"
+    is_failed = (s_log.step_status == "FAILURE")
+    raw_text = str(s_log.generated_response or "").strip()
+    display_title = f"Step {step_idx}: {base_name}"
+    display_text = raw_text
+
+    if raw_text.startswith("{") and raw_text.endswith("}"):
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "passed" in parsed and "reasoning" in parsed:
+                passed = bool(parsed.get("passed"))
+                reasoning = str(parsed.get("reasoning") or "").strip()
+                display_title = f"Step {step_idx}: {base_name} (Evaluation)"
+                verdict_label = "Passed" if passed else "Continuing / Needs Input"
+                display_text = f"**Evaluation ({verdict_label})**: {reasoning}"
+                if not passed and s_log.step_status == "FAILURE":
+                    is_failed = True
+        except (ValueError, TypeError):
+            pass
+
+    html_content = (
+        mark_safe(markdown.markdown(display_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists']))
+        if markdown
+        else display_text
+    )
+    entry = {
+        "step_badge": "❌" if is_failed else "✅",
+        "step_title": display_title,
+        "html_content": html_content,
+    }
+    return entry, base_name, is_failed
+
+
 def group_conversation_logs_for_display(logs):
     """
-    Groups intermediate blueprint logs under their primary/final response turn.
-    Extracts intermediate reasoning steps into `log.thinking_steps` and attaches
-    the lightweight node visualizer (`log.visualizer_html`).
+    Groups intermediate blueprint TRACE logs under their primary TURN response bubble.
+    - Separates consecutive turns of multi-turn blueprints (e.g. 'Grill me!') into distinct bubbles.
+    - Uses the TURN record's `generated_response` (`final_response`) for the main reply bubble,
+      keeping TRACE action and evaluation steps inside `log.thinking_steps`.
+    - Preserves legacy grouping for historical/test logs where all step rows used `log_kind='TURN'`.
     """
     from metacognition.visualizer import render_blueprint_visualizer_html
 
@@ -68,27 +194,134 @@ def group_conversation_logs_for_display(logs):
     while i < n:
         log = logs[i]
 
-        # If this log is part of an async streaming session, pass it as-is
+        # If this log is currently awaiting live async SSE streaming, render placeholder as-is
         resp = str(log.generated_response or "")
-        if resp.startswith('<div id="blueprint-exec-'):
+        if resp.startswith('<div id="blueprint-exec-') or (
+            log.blueprint_id and not resp.strip() and getattr(log, "log_kind", "TURN") == PromptResponseLog.LogKind.TURN
+        ):
+            # Still advance past any already-written TRACE children belonging to this in-flight turn
+            j = i + 1
+            while (
+                j < n
+                and logs[j].blueprint_id == log.blueprint_id
+                and getattr(logs[j], "log_kind", "TURN") == PromptResponseLog.LogKind.TRACE
+            ):
+                j += 1
             _prepare_log_for_display(log)
             display_logs.append(log)
-            i += 1
+            i = j
             continue
 
-        # Check if this log is part of a blueprint run
         if log.blueprint_id:
             blueprint = log.blueprint
-            run_logs = [log]
-            j = i + 1
+            log_kind = getattr(log, "log_kind", PromptResponseLog.LogKind.TURN)
 
-            # Collect consecutive logs that belong to the same blueprint run
-            while j < n and logs[j].blueprint_id == log.blueprint_id:
-                if logs[j].parent_log_id == run_logs[-1].id or logs[j].created_at >= run_logs[-1].created_at:
-                    run_logs.append(logs[j])
+            # Modern WS27+ path A: TURN log followed by 0..k TRACE logs for this single turn
+            if (
+                log_kind == PromptResponseLog.LogKind.TURN
+                and i + 1 < n
+                and logs[i + 1].blueprint_id == log.blueprint_id
+                and getattr(logs[i + 1], "log_kind", "TURN") == PromptResponseLog.LogKind.TRACE
+            ):
+                trace_logs = []
+                j = i + 1
+                while (
+                    j < n
+                    and logs[j].blueprint_id == log.blueprint_id
+                    and getattr(logs[j], "log_kind", "TURN") == PromptResponseLog.LogKind.TRACE
+                ):
+                    trace_logs.append(logs[j])
+                    j += 1
+
+                intermediate_steps = []
+                completed_step_names = []
+                failed_step_names = []
+                for step_idx, t_log in enumerate(trace_logs, start=1):
+                    entry, base_name, is_failed = _format_trace_step_entry(step_idx, t_log)
+                    intermediate_steps.append(entry)
+                    if is_failed:
+                        if base_name not in failed_step_names:
+                            failed_step_names.append(base_name)
+                    elif base_name not in completed_step_names:
+                        completed_step_names.append(base_name)
+
+                log.thinking_steps = intermediate_steps
+                log.input_tokens = log.input_tokens or sum(l.input_tokens for l in trace_logs)
+                log.output_tokens = log.output_tokens or sum(l.output_tokens for l in trace_logs)
+                log.visualizer_html = render_blueprint_visualizer_html(
+                    blueprint,
+                    completed_steps=completed_step_names,
+                    active_step=None,
+                    failed_steps=failed_step_names,
+                )
+                _prepare_log_for_display(log)
+                display_logs.append(log)
+                i = j
+                continue
+
+            # Modern WS27+ path B: Synchronous run_blueprint without initial_log_id creates TRACE logs
+            # first, followed immediately by the synthesized TURN log at the end of the turn.
+            if log_kind == PromptResponseLog.LogKind.TRACE:
+                trace_logs = [log]
+                j = i + 1
+                while (
+                    j < n
+                    and logs[j].blueprint_id == log.blueprint_id
+                    and getattr(logs[j], "log_kind", "TURN") == PromptResponseLog.LogKind.TRACE
+                ):
+                    trace_logs.append(logs[j])
+                    j += 1
+
+                primary_log = None
+                if (
+                    j < n
+                    and logs[j].blueprint_id == log.blueprint_id
+                    and getattr(logs[j], "log_kind", "TURN") == PromptResponseLog.LogKind.TURN
+                ):
+                    primary_log = logs[j]
                     j += 1
                 else:
-                    break
+                    primary_log = trace_logs[-1]
+                    trace_logs = trace_logs[:-1]
+
+                intermediate_steps = []
+                completed_step_names = []
+                failed_step_names = []
+                for step_idx, t_log in enumerate(trace_logs, start=1):
+                    entry, base_name, is_failed = _format_trace_step_entry(step_idx, t_log)
+                    intermediate_steps.append(entry)
+                    if is_failed:
+                        if base_name not in failed_step_names:
+                            failed_step_names.append(base_name)
+                    elif base_name not in completed_step_names:
+                        completed_step_names.append(base_name)
+
+                primary_log.thinking_steps = intermediate_steps
+                primary_log.input_tokens = primary_log.input_tokens or sum(l.input_tokens for l in trace_logs)
+                primary_log.output_tokens = primary_log.output_tokens or sum(l.output_tokens for l in trace_logs)
+                primary_log.visualizer_html = render_blueprint_visualizer_html(
+                    blueprint,
+                    completed_steps=completed_step_names,
+                    active_step=None,
+                    failed_steps=failed_step_names,
+                )
+                _prepare_log_for_display(primary_log)
+                display_logs.append(primary_log)
+                i = j
+                continue
+
+            # Legacy path C: Pre-WS27 logs where consecutive reasoning_step rows were all stored as TURN
+            run_logs = [log]
+            j = i + 1
+            while (
+                j < n
+                and logs[j].blueprint_id == log.blueprint_id
+                and getattr(logs[j], "log_kind", "TURN") == PromptResponseLog.LogKind.TURN
+                and logs[j].reasoning_step_id is not None
+                and logs[j].parent_log_id == run_logs[-1].id
+            ):
+                run_logs.append(logs[j])
+                j += 1
 
             if len(run_logs) > 1:
                 initial_log = run_logs[0]
@@ -101,21 +334,12 @@ def group_conversation_logs_for_display(logs):
                 total_out = sum(l.output_tokens for l in run_logs)
 
                 for step_idx, s_log in enumerate(run_logs[:-1], start=1):
-                    step_name = s_log.reasoning_step.name if s_log.reasoning_step else f"Step {step_idx}"
-                    is_failed = (s_log.step_status == "FAILURE")
+                    entry, base_name, is_failed = _format_trace_step_entry(step_idx, s_log)
+                    intermediate_steps.append(entry)
                     if is_failed:
-                        failed_step_names.append(step_name)
+                        failed_step_names.append(base_name)
                     else:
-                        completed_step_names.append(step_name)
-
-                    step_text = str(s_log.generated_response or "").strip()
-                    html_content = mark_safe(markdown.markdown(step_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists'])) if markdown else step_text
-
-                    intermediate_steps.append({
-                        "step_badge": "❌" if is_failed else "✅",
-                        "step_title": f"Step {step_idx}: {step_name}",
-                        "html_content": html_content,
-                    })
+                        completed_step_names.append(base_name)
 
                 leaf_step_name = leaf_log.reasoning_step.name if leaf_log.reasoning_step else f"Step {len(run_logs)}"
                 if leaf_log.step_status == "FAILURE":
@@ -131,23 +355,23 @@ def group_conversation_logs_for_display(logs):
                     blueprint,
                     completed_steps=completed_step_names,
                     active_step=None,
-                    failed_steps=failed_step_names
+                    failed_steps=failed_step_names,
                 )
                 _prepare_log_for_display(leaf_log)
                 display_logs.append(leaf_log)
                 i = j
                 continue
-            else:
-                log.thinking_steps = []
-                log.visualizer_html = render_blueprint_visualizer_html(blueprint)
-                _prepare_log_for_display(log)
-                display_logs.append(log)
-                i += 1
-                continue
-        else:
+
+            log.thinking_steps = []
+            log.visualizer_html = render_blueprint_visualizer_html(blueprint)
             _prepare_log_for_display(log)
             display_logs.append(log)
             i += 1
+            continue
+
+        _prepare_log_for_display(log)
+        display_logs.append(log)
+        i += 1
 
     return display_logs
 
@@ -298,7 +522,10 @@ def send_message(request):
         )
 
     # 2. Execute Generation (Blueprint or Native)
-    parent_log = conversation.logs.order_by('-created_at').first()
+    parent_log = (
+        conversation.logs.filter(log_kind=PromptResponseLog.LogKind.TURN).order_by('-created_at').first()
+        or conversation.logs.order_by('-created_at').first()
+    )
     if blueprint_id:
         target_bp = CognitiveBlueprint.objects.filter(id=blueprint_id).first()
         if target_bp:
@@ -320,7 +547,10 @@ def send_message(request):
                 conversation_id=str(conversation.id),
                 user_id=request.user.id
             )
-            log = conversation.logs.order_by('-created_at').first()
+            log = (
+                conversation.logs.filter(log_kind=PromptResponseLog.LogKind.TURN).order_by('-created_at').first()
+                or conversation.logs.order_by('-created_at').first()
+            )
             if not log:
                 log = PromptResponseLog.objects.create(
                     conversation=conversation,
@@ -347,21 +577,7 @@ def send_message(request):
                 output_tokens=0
             )
 
-            streaming_markup = f"""<div id="blueprint-exec-{run_id}" data-signals="{{isStreaming: true}}" data-on-load="@get('/api/meta/stream_blueprint/?run_id={run_id}&log_id={log.id}')">
-<div id="blueprint-visualizer" class="blueprint-visualizer"></div>
-<div id="blueprint-status" class="agent-step active">
-    <span class="badge">Dispatched</span>
-    <strong>Executing cognitive blueprint asynchronously...</strong>
-</div>
-<div id="tool-approval-container"></div>
-<details id="blueprint-thinking-trace" class="blueprint-thinking-trace" open>
-    <summary class="thinking-trace-summary" id="thinking-trace-summary">💭 Thinking Trace (0 steps)</summary>
-    <div id="monologue-stream" class="thinking-trace-content"></div>
-</details>
-<div id="blueprint-final-response" class="blueprint-final-response"></div>
-</div>"""
-            log.generated_response = streaming_markup
-            log.save(update_fields=["generated_response"])
+            streaming_markup = _build_blueprint_streaming_markup(run_id, log.id)
 
             task_run_blueprint_async.enqueue(
                 blueprint_id=int(blueprint_id),
@@ -372,6 +588,9 @@ def send_message(request):
                 parent_log_id=str(parent_log.id) if parent_log else None,
                 initial_log_id=str(log.id)
             )
+            log.refresh_from_db()
+            if not log.generated_response:
+                log._streaming_markup = streaming_markup
 
     else:
         messages = conversation.as_messages()
@@ -465,17 +684,7 @@ def send_message(request):
             output_tokens=0,
         )
 
-        streaming_markup = (
-            f'<div id="gen-stream-{run_id}" data-signals="{{isStreaming: true}}" '
-            f'data-on-load="@get(\'/demo/stream_generation/?run_id={run_id}&log_id={log.id}\')">'
-            '<div class="agent-step active">'
-            '<span class="badge">Generating</span>'
-            '<strong>Generating response...</strong>'
-            '</div>'
-            '</div>'
-        )
-        log.generated_response = streaming_markup
-        log.save(update_fields=["generated_response"])
+        streaming_markup = _build_generation_streaming_markup(run_id, log.id)
 
         task_generate_response.enqueue(
             messages=messages_for_llm,
@@ -488,6 +697,8 @@ def send_message(request):
             rag_selections=rag_selections,
         )
         log.refresh_from_db()
+        if not log.generated_response:
+            log._streaming_markup = streaming_markup
         
     # 3. Render formatting
     _prepare_log_for_display(log)
@@ -504,74 +715,209 @@ def send_message(request):
     return HttpResponse(response_html + "\n" + files_html)
 
 
+_SSE_GENERATION_TIMEOUT_SECONDS = 600.0
+
+
+def _is_task_unclaimed_ready(run_id: str) -> bool:
+    """Returns True if the background task for `run_id` is still sitting unclaimed in `READY` status."""
+    if not run_id:
+        return False
+    try:
+        from verbal_tasks.models import TaskRecord, TaskRecordStatus
+
+        task = TaskRecord.objects.filter(kwargs_json__run_id=run_id).order_by("-enqueued_at").first()
+        return bool(task and task.status == TaskRecordStatus.READY)
+    except Exception:
+        return False
+
+
+def _read_completed_generation_log(log_id: str) -> tuple[str, int | None, int | None] | None:
+    """
+    Checks PostgreSQL for a finished `PromptResponseLog` (whose `generated_response` is no
+    longer the `<div id="gen-stream-..."` placeholder). Returns `(text, input_tokens, output_tokens)`
+    or `None` if generation is still in progress.
+    """
+    if not log_id:
+        return None
+    log = PromptResponseLog.objects.filter(id=log_id).first()
+    if log and log.generated_response and not log.generated_response.startswith('<div id="gen-stream-'):
+        return log.generated_response, log.input_tokens, log.output_tokens
+    return None
+
+
+def _build_completed_generation_frames(
+    run_id: str,
+    log_id: str,
+    final_text: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> list[str]:
+    """Formats the Datastar SSE frames that replace the generation spinner with rendered Markdown."""
+    from metacognition.datastar import DatastarSSE
+
+    html = (
+        markdown.markdown(final_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists'])
+        if markdown
+        else final_text
+    )
+    frames = [
+        DatastarSSE.patch_elements(
+            f'<div id="gen-stream-{run_id}" class="markdown-body">{html}</div>',
+            selector=f"#gen-stream-{run_id}",
+            mode="morph",
+        )
+    ]
+    if log_id and output_tokens is not None:
+        out_frag = f'<span id="token-out-{log_id}" style="color: var(--text-main); font-weight: 600;">{output_tokens}</span>'
+        frames.append(DatastarSSE.patch_elements(out_frag, selector=f"#token-out-{log_id}", mode="morph"))
+    if log_id and input_tokens is not None:
+        in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{input_tokens}</span>'
+        frames.append(DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph"))
+    frames.append(DatastarSSE.patch_signals({"isStreaming": False, "status": "completed"}))
+    return frames
+
+
 @login_required
 def stream_generation(request):
     """
     Server-Sent Events (SSE) streaming endpoint using Datastar protocol.
-    Streams DOM fragment patches when background LLM generation completes.
+    Uses native async `psycopg` LISTEN under Granian ASGI (and sync LISTEN under WSGI) with
+    a 600s timeout, `: keepalive` heartbeats, and untruncated `PromptResponseLog` reconciliation.
     """
+    from asgiref.sync import sync_to_async
     from metacognition.datastar import DatastarSSE
 
     run_id = request.GET.get("run_id", "")
     log_id = request.GET.get("log_id", "")
+    channel_name = f"verbal_events_{run_id}"
 
-    def event_generator():
+    def sync_event_generator():
         yield DatastarSSE.patch_signals({
             "isStreaming": True,
             "runId": run_id,
-            "status": "generating"
+            "status": "generating",
         })
 
-        # Fast path: check if the log already has a completed response
-        if log_id:
-            log = PromptResponseLog.objects.filter(id=log_id).first()
-            if log and log.generated_response and not log.generated_response.startswith('<div id="gen-stream-'):
-                html = markdown.markdown(log.generated_response, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists']) if markdown else log.generated_response
-                frag = f'<div id="gen-stream-{run_id}" class="markdown-body">{html}</div>'
-                yield DatastarSSE.patch_elements(frag, selector=f"#gen-stream-{run_id}", mode="morph")
-                if log.output_tokens:
-                    out_frag = f'<span id="token-out-{log_id}" style="color: var(--text-main); font-weight: 600;">{log.output_tokens}</span>'
-                    yield DatastarSSE.patch_elements(out_frag, selector=f"#token-out-{log_id}", mode="morph")
-                if log.input_tokens:
-                    in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{log.input_tokens}</span>'
-                    yield DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph")
-                yield DatastarSSE.patch_signals({"isStreaming": False, "status": "completed"})
-                return
+        existing = _read_completed_generation_log(log_id)
+        if existing is not None:
+            for frame in _build_completed_generation_frames(run_id, log_id, *existing):
+                yield frame
+            return
 
-        channel_name = f"verbal_events_{run_id}"
-        for event in subscribe_pg_events_sync(channel_name):
+        terminal_sent = False
+        for event in subscribe_pg_events_sync(channel_name, timeout=_SSE_GENERATION_TIMEOUT_SECONDS):
             event_type = event.get("event")
             data = event.get("data", {})
 
             if event_type == "completed":
-                final_text = data.get("final_response", "")
-                output_tokens = data.get("output_tokens")
-                input_tokens = data.get("input_tokens")
-                if (output_tokens is None or input_tokens is None) and log_id:
-                    fresh_log = PromptResponseLog.objects.filter(id=log_id).first()
-                    if fresh_log:
-                        output_tokens = fresh_log.output_tokens
-                        input_tokens = fresh_log.input_tokens
-
-                html = markdown.markdown(final_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists']) if markdown else final_text
-                frag = f'<div id="gen-stream-{run_id}" class="markdown-body">{html}</div>'
-                yield DatastarSSE.patch_elements(frag, selector=f"#gen-stream-{run_id}", mode="morph")
-                if log_id and output_tokens is not None:
-                    out_frag = f'<span id="token-out-{log_id}" style="color: var(--text-main); font-weight: 600;">{output_tokens}</span>'
-                    yield DatastarSSE.patch_elements(out_frag, selector=f"#token-out-{log_id}", mode="morph")
-                if log_id and input_tokens is not None:
-                    in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{input_tokens}</span>'
-                    yield DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph")
-                yield DatastarSSE.patch_signals({"isStreaming": False, "status": "completed"})
+                persisted = _read_completed_generation_log(log_id)
+                if persisted is not None:
+                    final_text, input_tokens, output_tokens = persisted
+                else:
+                    final_text = data.get("final_response", "")
+                    input_tokens = data.get("input_tokens")
+                    output_tokens = data.get("output_tokens")
+                for frame in _build_completed_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
+                    yield frame
+                terminal_sent = True
                 break
-            elif event_type == "error":
+
+            if event_type == "error":
                 err_msg = data.get("error", "Generation error")
                 frag = f'<div id="gen-stream-{run_id}" class="agent-step error"><span class="badge badge-error">Error</span><strong>{err_msg}</strong></div>'
                 yield DatastarSSE.patch_elements(frag, selector=f"#gen-stream-{run_id}", mode="morph")
                 yield DatastarSSE.patch_signals({"isStreaming": False, "status": "error"})
+                terminal_sent = True
                 break
 
-    return StreamingHttpResponse(event_generator(), content_type="text/event-stream")
+            if event_type == "heartbeat":
+                yield DatastarSSE.keepalive()
+                reconciled = _read_completed_generation_log(log_id)
+                if reconciled is not None:
+                    for frame in _build_completed_generation_frames(run_id, log_id, *reconciled):
+                        yield frame
+                    terminal_sent = True
+                    break
+                if _is_task_unclaimed_ready(run_id):
+                    queued_frag = (
+                        f'<div id="gen-stream-{run_id}"><div class="agent-step active">'
+                        '<span class="badge">Queued</span>'
+                        '<strong>Task queued in database — waiting for background task worker '
+                        '(run ./start_background_services.sh)...</strong></div></div>'
+                    )
+                    yield DatastarSSE.patch_elements(queued_frag, selector=f"#gen-stream-{run_id}", mode="morph")
+
+        if not terminal_sent:
+            reconciled = _read_completed_generation_log(log_id)
+            if reconciled is not None:
+                for frame in _build_completed_generation_frames(run_id, log_id, *reconciled):
+                    yield frame
+
+    async def async_event_generator():
+        read_log_async = sync_to_async(_read_completed_generation_log, thread_sensitive=True)
+        check_ready_async = sync_to_async(_is_task_unclaimed_ready, thread_sensitive=True)
+        yield DatastarSSE.patch_signals({
+            "isStreaming": True,
+            "runId": run_id,
+            "status": "generating",
+        })
+
+        existing = await read_log_async(log_id)
+        if existing is not None:
+            for frame in _build_completed_generation_frames(run_id, log_id, *existing):
+                yield frame
+            return
+
+        terminal_sent = False
+        async for event in subscribe_pg_events_async(channel_name, timeout=_SSE_GENERATION_TIMEOUT_SECONDS):
+            event_type = event.get("event")
+            data = event.get("data", {})
+
+            if event_type == "completed":
+                persisted = await read_log_async(log_id)
+                if persisted is not None:
+                    final_text, input_tokens, output_tokens = persisted
+                else:
+                    final_text = data.get("final_response", "")
+                    input_tokens = data.get("input_tokens")
+                    output_tokens = data.get("output_tokens")
+                for frame in _build_completed_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
+                    yield frame
+                terminal_sent = True
+                break
+
+            if event_type == "error":
+                err_msg = data.get("error", "Generation error")
+                frag = f'<div id="gen-stream-{run_id}" class="agent-step error"><span class="badge badge-error">Error</span><strong>{err_msg}</strong></div>'
+                yield DatastarSSE.patch_elements(frag, selector=f"#gen-stream-{run_id}", mode="morph")
+                yield DatastarSSE.patch_signals({"isStreaming": False, "status": "error"})
+                terminal_sent = True
+                break
+
+            if event_type == "heartbeat":
+                yield DatastarSSE.keepalive()
+                reconciled = await read_log_async(log_id)
+                if reconciled is not None:
+                    for frame in _build_completed_generation_frames(run_id, log_id, *reconciled):
+                        yield frame
+                    terminal_sent = True
+                    break
+                if await check_ready_async(run_id):
+                    queued_frag = (
+                        f'<div id="gen-stream-{run_id}"><div class="agent-step active">'
+                        '<span class="badge">Queued</span>'
+                        '<strong>Task queued in database — waiting for background task worker '
+                        '(run ./start_background_services.sh)...</strong></div></div>'
+                    )
+                    yield DatastarSSE.patch_elements(queued_frag, selector=f"#gen-stream-{run_id}", mode="morph")
+
+        if not terminal_sent:
+            reconciled = await read_log_async(log_id)
+            if reconciled is not None:
+                for frame in _build_completed_generation_frames(run_id, log_id, *reconciled):
+                    yield frame
+
+    return DatastarSSE.streaming_response(request, sync_event_generator, async_event_generator)
 
 
 
@@ -723,6 +1069,7 @@ def branch_conversation(request, log_id):
             reasoning_step=old_log.reasoning_step,
             step_status=old_log.step_status,
             blueprint=old_log.blueprint,
+            log_kind=old_log.log_kind,
         )
         log_map[old_log.id] = cloned_log
         last_cloned = cloned_log

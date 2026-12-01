@@ -230,7 +230,7 @@ def publish_pg_event(channel: str, event_type: str, payload: dict) -> bool:
         return False
 
 
-def subscribe_pg_events_sync(channel: str, timeout: float = 30.0) -> Generator[Dict[str, Any], None, None]:
+def subscribe_pg_events_sync(channel: str, timeout: float = 600.0) -> Generator[Dict[str, Any], None, None]:
     """
     Synchronous generator listening for PostgreSQL notifications on a channel.
     Falls back gracefully to in-memory queue if PostgreSQL connection is not available.
@@ -312,7 +312,7 @@ def subscribe_pg_events_sync(channel: str, timeout: float = 30.0) -> Generator[D
                 _in_memory_subscribers[channel_name].remove(queue)
 
 
-async def subscribe_pg_events_async(channel: str, timeout: float = 30.0) -> AsyncGenerator[Dict[str, Any], None]:
+async def subscribe_pg_events_async(channel: str, timeout: float = 600.0) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Asynchronous generator listening for PostgreSQL notifications via psycopg.AsyncConnection.
     Falls back gracefully to asyncio.Queue if PostgreSQL connection is not available.

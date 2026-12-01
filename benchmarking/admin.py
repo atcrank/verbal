@@ -62,7 +62,7 @@ from .exporters import export_scenarios
 import os
 from django.conf import settings
 
-@admin.action(description="Curate & Split into Fine-Tuning Dataset (85% Train / 15% Val)")
+@admin.action(description="Curate & Split into Fine-Tuning Dataset (85%% Train / 15%% Val)")
 def curate_and_split_action(modeladmin, request, queryset):
     count = 0
     for group in queryset:
@@ -86,7 +86,7 @@ def curate_and_split_action(modeladmin, request, queryset):
         except Exception as e:
             modeladmin.message_user(request, f"Error curating '{group.name}': {e}", level=messages.ERROR)
 
-@admin.action(description="Export to new Fine-Tuning Dataset (100% Train)")
+@admin.action(description="Export to new Fine-Tuning Dataset (100%% Train)")
 def export_to_dataset(modeladmin, request, queryset):
     count = 0
     # Ensure datasets directory exists

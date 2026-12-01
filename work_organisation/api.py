@@ -363,13 +363,9 @@ def stream_session_events(request, session_id: int):
     """
     Real-time Datastar SSE endpoint for synchronized canvas mutations.
     """
-    response = StreamingHttpResponse(
-        stream_whiteboard_events(session_id),
-        content_type="text/event-stream"
-    )
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    from metacognition.datastar import DatastarSSE
+
+    return DatastarSSE.streaming_response(request, lambda: stream_whiteboard_events(session_id))
 
 
 @router.post("/stream_response/", auth=None)
@@ -400,10 +396,9 @@ def stream_llm_response(request, payload: TokenStreamRequestSchema):
             logger.error(f"Error streaming LLM tokens: {e}")
             yield f"data: {json.dumps({'error': str(e)})}\n\n"
 
-    response = StreamingHttpResponse(token_generator(), content_type="text/event-stream")
-    response["Cache-Control"] = "no-cache"
-    response["X-Accel-Buffering"] = "no"
-    return response
+    from metacognition.datastar import DatastarSSE
+
+    return DatastarSSE.streaming_response(request, token_generator)
 
 
 @router.post("/cards/")
