@@ -212,7 +212,11 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
         raw_title = Path(rel_path).stem
         try:
             from grips.models import ConceptNode, KnowledgeEdge
-            db_node = ConceptNode.objects.select_related('domain', 'source_chunk').filter(slug=raw_title).first()
+            db_node = (
+                ConceptNode.objects.select_related('domain', 'source_chunk')
+                .filter(slug__iexact=raw_title)
+                .first()
+            )
         except Exception:
             db_node = None
 
@@ -270,6 +274,103 @@ def get_page_content_and_sha(rel_path: str) -> dict[str, Any]:
                 'incoming_citations': [],
                 'outgoing_citations': [],
             }
+
+        # Fallback for unexported Document (doc-<id>) or Reference (ref-<id>) records in PostgreSQL
+        try:
+            from background_resources.models import Document
+            from grobid_client.models import Citation, Reference
+
+            doc_m = re.match(r'^doc-(\d+)', raw_title)
+            ref_m = re.match(r'^ref-(\d+)', raw_title)
+            db_doc = Document.objects.filter(id=int(doc_m.group(1))).first() if doc_m else None
+            db_ref = (
+                getattr(db_doc, 'grobid_metadata', None)
+                if db_doc is not None
+                else (Reference.objects.select_related('document').filter(id=int(ref_m.group(1))).first() if ref_m else None)
+            )
+            if db_ref is not None and db_doc is None and db_ref.document:
+                db_doc = db_ref.document
+
+            if db_doc is not None or db_ref is not None:
+                doc_title = (db_doc.title if db_doc else (db_ref.title if db_ref else raw_title)) or raw_title
+                clean_doc_title = clean_human_title(doc_title, raw_title)
+                authors_val = (db_ref.authors if db_ref and db_ref.authors else (db_doc.author if db_doc else None))
+                year_val = db_ref.year if db_ref else None
+                doi_val = db_ref.doi if db_ref else None
+                pdf_url_val = db_doc.file.url if db_doc and db_doc.file else None
+
+                doc_fm: dict[str, Any] = {
+                    'type': 'document' if db_doc else 'reference',
+                    'title': doc_title,
+                    'is_full_document': bool(db_doc),
+                }
+                if authors_val:
+                    doc_fm['authors'] = authors_val
+                if year_val:
+                    doc_fm['year'] = year_val
+                if doi_val:
+                    doc_fm['doi'] = doi_val
+
+                doc_body_parts = [f"# {doc_title}"]
+                if db_ref and db_ref.abstract:
+                    doc_body_parts.append(f"## Abstract\n\n{db_ref.abstract}")
+
+                in_citations = []
+                out_citations = []
+                if db_ref is not None:
+                    for cit in Citation.objects.filter(target_reference=db_ref).select_related('source_reference__document')[:30]:
+                        src_ref = cit.source_reference
+                        src_doc = getattr(src_ref, 'document', None)
+                        src_slug = f"doc-{src_doc.id}" if src_doc else f"ref-{src_ref.id}"
+                        in_citations.append({
+                            'source_title': clean_human_title(src_ref.title or (src_doc.title if src_doc else 'Unknown Source')),
+                            'source_slug': src_slug,
+                            'is_full_document': bool(src_doc),
+                            'context_text': cit.context_text,
+                            'raw_reference_string': cit.raw_reference_string,
+                        })
+                    cit_lines = []
+                    for cit in Citation.objects.filter(source_reference=db_ref).select_related('target_reference__document')[:30]:
+                        tgt_ref = cit.target_reference
+                        if tgt_ref:
+                            tgt_doc = getattr(tgt_ref, 'document', None)
+                            tgt_slug = f"doc-{tgt_doc.id}" if tgt_doc else f"ref-{tgt_ref.id}"
+                            tgt_title = clean_human_title(tgt_ref.title or 'Unknown Target')
+                            out_citations.append({
+                                'target_title': tgt_title,
+                                'target_slug': tgt_slug,
+                                'is_full_document': bool(tgt_doc),
+                                'raw_reference_string': cit.raw_reference_string,
+                            })
+                            cit_lines.append(f"- [[{tgt_slug}|{tgt_title}]]")
+                    if cit_lines:
+                        doc_body_parts.append("## Citations\n\n" + "\n".join(cit_lines))
+
+                doc_body = "\n\n".join(doc_body_parts)
+                return {
+                    'exists': True,
+                    'rel_path': rel_path,
+                    'slug': raw_title,
+                    'title': doc_title,
+                    'clean_title': clean_doc_title,
+                    'frontmatter': doc_fm,
+                    'markdown': format_frontmatter_and_body(doc_fm, doc_body),
+                    'body': doc_body,
+                    'commit_sha': None,
+                    'last_modified': None,
+                    'backlinks': get_backlinks_for_slug(raw_title),
+                    'is_reference': True,
+                    'is_full_document': bool(db_doc),
+                    'document_id': db_doc.id if db_doc else None,
+                    'pdf_url': pdf_url_val,
+                    'authors': authors_val,
+                    'year': year_val,
+                    'doi': doi_val,
+                    'incoming_citations': in_citations,
+                    'outgoing_citations': out_citations,
+                }
+        except Exception as exc:
+            logger.warning("Database fallback for literature page %s skipped: %s", raw_title, exc)
 
         return {
             'exists': False,

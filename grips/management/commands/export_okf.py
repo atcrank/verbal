@@ -3,16 +3,47 @@ import re
 import yaml
 import subprocess
 from django.core.management.base import BaseCommand
-from django.conf import settings
 from grips.models import ConceptNode, KnowledgeEdge
+from grips.wiki_service import get_wiki_root
 from background_resources.models import Document
 from grobid_client.models import Reference, Citation
+
+OKF_EXPORTER_NAME = "Verbal OKF Exporter"
+OKF_EXPORTER_EMAIL = "okf@verbal.local"
+
+
+def _has_human_git_edit(export_dir: str, filepath: str) -> bool:
+    """
+    Returns True if `filepath` already exists inside `export_dir` and its latest
+    Git commit was authored by someone other than the automated OKF exporter.
+    """
+    if not os.path.isfile(filepath) or not os.path.exists(os.path.join(export_dir, ".git")):
+        return False
+    rel_path = os.path.relpath(filepath, export_dir)
+    res = subprocess.run(
+        ["git", "-c", f"safe.directory={export_dir}", "log", "-n", "1", "--format=%ae", "--", rel_path],
+        cwd=export_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    last_email = res.stdout.strip()
+    return bool(last_email and last_email != OKF_EXPORTER_EMAIL)
+
 
 class Command(BaseCommand):
     help = "Exports Grips and Documents to Google Open Knowledge Format (OKF) directory."
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--overwrite-docs",
+            action="store_true",
+            help="Overwrite existing document/reference Markdown files even if manually annotated in the wiki.",
+        )
+
     def handle(self, *args, **options):
-        export_dir = os.path.join(settings.BASE_DIR, 'workspaces', 'grips_okf')
+        overwrite_docs = bool(options.get("overwrite_docs"))
+        export_dir = str(get_wiki_root().resolve())
         os.makedirs(export_dir, exist_ok=True)
         
         concepts_dir = os.path.join(export_dir, 'concepts')
@@ -71,7 +102,7 @@ class Command(BaseCommand):
                         content += f" ({edge.justification})"
                     content += "\n"
                     
-            with open(filepath, 'w') as f:
+            with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(content)
                 
         # 2. Export Documents and Citations
@@ -128,8 +159,9 @@ class Command(BaseCommand):
                         else:
                             content += f"- {cit.raw_reference_string[:100]}...\n"
                             
-            with open(filepath, 'w') as f:
-                f.write(content)
+            if overwrite_docs or not _has_human_git_edit(export_dir, filepath):
+                with open(filepath, 'w', encoding='utf-8') as f:
+                    f.write(content)
 
         # 2.5 Export Orphaned References (Cited Only)
         orphaned_refs = Reference.objects.filter(document__isnull=True)
@@ -165,21 +197,35 @@ class Command(BaseCommand):
                         content += f"  > \"{cit.context_text.strip()}\"\n"
                 content += "\n"
 
-            with open(filepath, 'w') as f:
-                f.write(content)
+            if overwrite_docs or not _has_human_git_edit(export_dir, filepath):
+                with open(filepath, 'w', encoding='utf-8') as f:
+                    f.write(content)
 
         self.stdout.write(self.style.SUCCESS("Files written successfully."))
         
-        # 3. Git Automation
+        # 3. Git Automation (explicit author env + safe.directory for ProtectHome=yes workers)
         try:
+            git_env = os.environ.copy()
+            git_env.setdefault("GIT_AUTHOR_NAME", OKF_EXPORTER_NAME)
+            git_env.setdefault("GIT_AUTHOR_EMAIL", OKF_EXPORTER_EMAIL)
+            git_env.setdefault("GIT_COMMITTER_NAME", OKF_EXPORTER_NAME)
+            git_env.setdefault("GIT_COMMITTER_EMAIL", OKF_EXPORTER_EMAIL)
+            git_base = ["git", "-c", f"safe.directory={export_dir}"]
+
             if not os.path.exists(os.path.join(export_dir, '.git')):
-                subprocess.run(['git', 'init'], cwd=export_dir, check=True, capture_output=True)
+                subprocess.run([*git_base, 'init'], cwd=export_dir, env=git_env, check=True, capture_output=True)
             
-            subprocess.run(['git', 'add', '.'], cwd=export_dir, check=True, capture_output=True)
+            subprocess.run([*git_base, 'add', '.'], cwd=export_dir, env=git_env, check=True, capture_output=True)
             
-            status = subprocess.run(['git', 'status', '--porcelain'], cwd=export_dir, capture_output=True, text=True)
+            status = subprocess.run([*git_base, 'status', '--porcelain'], cwd=export_dir, env=git_env, capture_output=True, text=True)
             if status.stdout.strip():
-                subprocess.run(['git', 'commit', '-m', 'Automated OKF Export'], cwd=export_dir, check=True, capture_output=True)
+                subprocess.run(
+                    [*git_base, 'commit', '-m', 'Automated OKF Export'],
+                    cwd=export_dir,
+                    env=git_env,
+                    check=True,
+                    capture_output=True,
+                )
                 self.stdout.write(self.style.SUCCESS("Git commit created successfully."))
             else:
                 self.stdout.write("No changes to commit in Git.")

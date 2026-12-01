@@ -1,5 +1,6 @@
 import os
 from django.conf import settings
+from django.http import HttpResponseRedirect
 from django.urls import path
 from django.template.response import TemplateResponse
 from django.contrib import admin, messages
@@ -11,6 +12,7 @@ from .tasks import (
     task_digest_corpus_level_1,
     task_digest_corpus_level_2,
     task_digest_corpus_level_3,
+    task_export_okf,
 )
 from background_resources.models import Document
 
@@ -75,13 +77,42 @@ def lint_concepts_action(modeladmin, request, queryset):
     modeladmin.message_user(request, f"Queued {count} concept(s) for automated linting.", level=messages.SUCCESS)
 
 
+@admin.action(description="📤 Export OKF Workspace (Write Markdown & Git Commit)")
+def export_okf_workspace_action(modeladmin, request, queryset):
+    """
+    Queues task_export_okf to materialize ConceptNodes, Documents, and References
+    into workspaces/grips_okf and record an Automated OKF Export Git commit.
+    Works with or without row checkboxes selected.
+    """
+    task_export_okf.enqueue()
+    modeladmin.message_user(
+        request,
+        "Queued OKF Workspace export to workspaces/grips_okf (Markdown files + Git commit).",
+        level=messages.SUCCESS,
+    )
+
+
+class _OKFWorkspaceExportAdminMixin:
+    """Allows export_okf_workspace_action to run from the Actions bar even when zero rows are ticked."""
+
+    def changelist_view(self, request, extra_context=None):
+        if (
+            request.method == "POST"
+            and request.POST.get("action") == "export_okf_workspace_action"
+            and not request.POST.getlist(admin.helpers.ACTION_CHECKBOX_NAME)
+        ):
+            export_okf_workspace_action(self, request, self.get_queryset(request))
+            return HttpResponseRedirect(request.get_full_path())
+        return super().changelist_view(request, extra_context=extra_context)
+
+
 @admin.register(ConceptNode)
-class ConceptNodeAdmin(admin.ModelAdmin):
+class ConceptNodeAdmin(_OKFWorkspaceExportAdminMixin, admin.ModelAdmin):
     list_display = ('title', 'domain', 'slug', 'needs_linting', 'last_linted_at')
     list_filter = ('domain', 'needs_linting')
     search_fields = ('title', 'slug', 'focus_hint', 'narrative_content')
     prepopulated_fields = {'slug': ('title',)}
-    actions = [generate_narrative_action, lint_concepts_action]
+    actions = [generate_narrative_action, lint_concepts_action, export_okf_workspace_action]
     readonly_fields = ('rendered_narrative',)
     raw_id_fields = ('source_chunk', )
     
@@ -105,7 +136,10 @@ class ConceptNodeAdmin(admin.ModelAdmin):
         try:
             import markdown
             html = markdown.markdown(obj.narrative_content, extensions=['fenced_code', 'tables'])
-            return mark_safe(f'<div style="background-color: #f9f9f9; padding: 15px; border: 1px solid #ccc; border-radius: 5px;">{html}</div>')
+            return mark_safe(
+                f'<div style="background-color: var(--darkened-bg, #f9f9f9); color: var(--body-fg, #111827); '
+                f'padding: 15px; border: 1px solid var(--hairline-color, #ccc); border-radius: 5px;">{html}</div>'
+            )
         except ImportError:
             return mark_safe(f"<pre style='white-space: pre-wrap;'>{obj.narrative_content}</pre>")
             
@@ -121,11 +155,16 @@ class KnowledgeEdgeAdmin(admin.ModelAdmin):
 
 
 @admin.register(Domain)
-class DomainAdmin(admin.ModelAdmin):
+class DomainAdmin(_OKFWorkspaceExportAdminMixin, admin.ModelAdmin):
     list_display = ('name', 'created_at', 'document_count')
     search_fields = ('name', 'description', 'style_guide')
     filter_horizontal = ('documents',)
-    actions = [digest_corpus_level_1_action, digest_corpus_level_2_action, digest_corpus_level_3_action]
+    actions = [
+        digest_corpus_level_1_action,
+        digest_corpus_level_2_action,
+        digest_corpus_level_3_action,
+        export_okf_workspace_action,
+    ]
     
     def document_count(self, obj):
         return obj.documents.count()

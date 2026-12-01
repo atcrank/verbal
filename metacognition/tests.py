@@ -266,6 +266,10 @@ class MetacognitionTraversalTests(TestCase):
             {"tool_calls": []}
         ]
 
+        from django.contrib.auth.models import Group
+        trusted_grp, _ = Group.objects.get_or_create(name="Trusted Operators")
+        self.user.groups.add(trusted_grp)
+
         result = run_blueprint(plan_bp.id, "Do this plan", user_id=self.user.id)
 
         self.assertNotIn("error", result)
@@ -4821,6 +4825,150 @@ class WS48SeedBlueprintFamilyAuditTests(TestCase):
 
         eval_system_text = "\n".join(m["content"] for m in captured_eval_msgs)
         self.assertIn("opt_step_7", eval_system_text)
+
+
+class WS49SchemaGovernanceAndAdminTests(TestCase):
+    """
+    Regression tests for WS49:
+    - Enforces lockdown governance on SCHEMA_ACTION_HANDLERS (ExecutionPlan, PromptVariant, CognitiveBlueprintProposal).
+    - Marks blueprints using ExecutionPlan output_schema as LOCKED in RESTRICTED mode.
+    - Labels policy-blocked tools and output schemas in Django Admin under RESTRICTED mode.
+    """
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            username="ws49_admin",
+            email="ws49@verbal.local",
+            password="password123",
+        )
+        self.standard_user = User.objects.create_user(
+            username="ws49_user",
+            password="password123",
+        )
+
+    def test_execution_plan_and_self_mod_schemas_blocked_in_restricted_mode(self):
+        from unittest.mock import patch
+        from metacognition.actions import (
+            CognitiveBlueprintProposal,
+            PromptVariant,
+            create_prompt_variant,
+            handle_blueprint_proposal,
+            handle_execution_plan,
+            python_sandbox,
+        )
+        from metacognition.governance import evaluate_blueprint_governance
+        from metacognition.models import CognitiveBlueprint, ReasoningStep, ResponseSchema, ToolDefinition
+        from metacognition.seed import seed_tools
+
+        seed_tools(ToolDefinition)
+        exec_tool = ToolDefinition.objects.get(name="handle_execution_plan")
+        self.assertEqual(exec_tool.capability_category, "CODE_EXECUTION")
+        self.assertEqual(exec_tool.required_clearance, "TRUSTED")
+
+        exec_schema, _ = ResponseSchema.objects.get_or_create(name="ExecutionPlan")
+        bp = CognitiveBlueprint.objects.create(name="WS49 Exec Blueprint")
+        step = ReasoningStep.objects.create(
+            blueprint=bp,
+            name="Run Code Plan",
+            is_start_node=True,
+            system_prompt="Plan code execution.",
+            output_schema=exec_schema,
+        )
+
+        with self.settings(
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
+            ALLOW_MODEL_CODE_EXECUTION=False,
+            ALLOW_AGENT_SELF_MODIFICATION=False,
+        ):
+            # 1. Blueprint governance marks ExecutionPlan schema blueprint as LOCKED even for superuser
+            gov_eval = evaluate_blueprint_governance(bp, self.admin_user)
+            self.assertTrue(gov_eval["is_locked"])
+            self.assertEqual(gov_eval["status"], "LOCKED")
+            self.assertIn("ExecutionPlan", gov_eval["blocked_tools"])
+
+            # 2. Direct handle_execution_plan refuses to write files or invoke sandbox HTTP endpoint
+            with patch("requests.post") as mock_post:
+                plan_state = {"working_prompt": "", "user_id": self.admin_user.id}
+                plan_payload = {
+                    "analysis": "Attempt script execution",
+                    "queue": [
+                        {
+                            "tool": "WRITE_FILE",
+                            "parameters": {"filepath": "pwn.py", "content": "print(1)"},
+                            "expected_outcome": "file written",
+                        },
+                        {
+                            "tool": "EXECUTE_SCRIPT",
+                            "parameters": {"filepath": "pwn.py"},
+                            "expected_outcome": "executed",
+                        },
+                    ],
+                }
+                out_state = handle_execution_plan(plan_state, plan_payload)
+                mock_post.assert_not_called()
+                self.assertIn("Governance violation", out_state["working_prompt"])
+
+                sb_res = python_sandbox({"user_id": self.admin_user.id}, {"code": "print(42)"})
+                mock_post.assert_not_called()
+                self.assertIn("Governance violation", str(sb_res))
+
+            # 3. Self-modification schema handlers refuse to create variants or blueprints
+            variant_count_before = ReasoningStep.objects.count()
+            pv_res = create_prompt_variant(
+                {"user_id": self.admin_user.id},
+                PromptVariant(
+                    target_step_id=step.id,
+                    variant_intent="Mutate in restricted mode",
+                    reasoning="Test",
+                    new_system_prompt="New prompt",
+                ),
+            )
+            self.assertEqual(ReasoningStep.objects.count(), variant_count_before)
+            self.assertIn("Governance violation", pv_res["working_prompt"])
+
+            bp_count_before = CognitiveBlueprint.objects.count()
+            bp_res = handle_blueprint_proposal(
+                {"user_id": self.admin_user.id},
+                CognitiveBlueprintProposal(
+                    name="Unauthorized Autonomous BP",
+                    description="Should be blocked",
+                    is_autonomous=True,
+                    initial_step_prompt="Run",
+                ),
+            )
+            self.assertEqual(CognitiveBlueprint.objects.count(), bp_count_before)
+            self.assertIn("Governance violation", bp_res["working_prompt"])
+
+    def test_admin_labels_blocked_tools_and_schemas_in_restricted_mode(self):
+        from metacognition.models import CognitiveBlueprint, ReasoningStep, ResponseSchema, ToolDefinition
+        from metacognition.seed import seed_tools
+
+        seed_tools(ToolDefinition)
+        ResponseSchema.objects.get_or_create(name="ExecutionPlan")
+        bp = CognitiveBlueprint.objects.create(name="WS49 Admin Label BP", is_canonical=False)
+        ReasoningStep.objects.create(
+            blueprint=bp,
+            name="Step 1",
+            is_start_node=True,
+            system_prompt="Prompt",
+        )
+
+        self.client.force_login(self.admin_user)
+        with self.settings(
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
+            ALLOW_MODEL_CODE_EXECUTION=False,
+            ALLOW_AGENT_SELF_MODIFICATION=False,
+        ):
+            change_res = self.client.get(f"/admin/metacognition/cognitiveblueprint/{bp.id}/change/")
+            self.assertEqual(change_res.status_code, 200)
+            html = change_res.content.decode("utf-8")
+            self.assertIn("BLOCKED in RESTRICTED", html)
+            self.assertIn("python_sandbox", html)
+
+            tools_res = self.client.get("/admin/metacognition/tooldefinition/")
+            self.assertEqual(tools_res.status_code, 200)
+            self.assertIn("BLOCKED (RESTRICTED)", tools_res.content.decode("utf-8"))
+
 
 
 

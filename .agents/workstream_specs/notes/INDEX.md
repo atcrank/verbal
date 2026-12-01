@@ -38,6 +38,7 @@
 * [2026-11-30] [Bug/SSE/Metacognition] WS48: Live Datastar SSE Streaming Under Granian ASGI, TURN/TRACE Log Grouping, and Seed Blueprint Audit (Status: completed) -> [../ws48_sse_streaming_log_grouping_and_seed_audit.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws48_sse_streaming_log_grouping_and_seed_audit.md)
 * [2026-12-01] [Architecture/Enduring] Local 12B Hardware Envelopes, Process Seams & ASGI SSE Streaming Guardrails (Status: enduring) -> [20261201_local_12b_hardware_seams_and_asgi_sse_guardrails.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261201_local_12b_hardware_seams_and_asgi_sse_guardrails.md)
 * [2026-12-01] [Architecture/Enduring] Blueprint `_call`/`_eval` Polarity, Terminal Deliverables & `TURN`/`TRACE` Isolation (Status: enduring) -> [20261201_blueprint_eval_polarity_and_turn_trace_isolation.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261201_blueprint_eval_polarity_and_turn_trace_isolation.md)
+* [2026-12-01] [Security/UI/Deployment] WS49: Schema Action Governance Enforcement, Admin Lockdown Labeling, and Grips Wiki Static/Content Rendering (Status: completed) -> [../ws49_schema_governance_and_wiki_static_rendering.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws49_schema_governance_and_wiki_static_rendering.md)
 
 
 

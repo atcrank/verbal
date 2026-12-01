@@ -1170,27 +1170,36 @@ def _make_action_node(step: ReasoningStep, root_mapping: Dict[int, int]):
                 logger.warning(f"Failed to merge Pydantic result into scratch: {e}")
 
             from .actions import SCHEMA_ACTION_HANDLERS
+            from .governance import is_schema_action_permitted
             schema_cls_name = result.__class__.__name__
             if schema_cls_name in SCHEMA_ACTION_HANDLERS:
-                try:
-                    handler = SCHEMA_ACTION_HANDLERS[schema_cls_name]
-                    action_state = {
-                        "working_prompt": "",
-                        "conversation_id": state.get("conversation_id"),
-                        "user_id": state.get("user_id"),
-                        "scratch": scratch_updates,
-                        "state_tree": state_tree_updates,
-                        "route_to": route_to
-                    }
-                    handled_res = handler(action_state, result)
-                    if handled_res.get("working_prompt"):
-                        additional_messages.append(HumanMessage(content=handled_res["working_prompt"]))
-                    if handled_res.get("route_to"):
-                        route_to = handled_res["route_to"]
-                    if handled_res.get("state_tree"):
-                        state_tree_updates = handled_res["state_tree"]
-                except Exception as e:
-                    logger.error(f"Error running schema action handler for {schema_cls_name}: {e}")
+                schema_ok, schema_reason = is_schema_action_permitted(schema_cls_name, user)
+                if not schema_ok:
+                    logger.warning(f"Blocked schema action handler '{schema_cls_name}': {schema_reason}")
+                    additional_messages.append(
+                        HumanMessage(content=f"[SYSTEM GOVERNANCE BLOCK]: Governance violation: {schema_reason}")
+                    )
+                    route_to = "END"
+                else:
+                    try:
+                        handler = SCHEMA_ACTION_HANDLERS[schema_cls_name]
+                        action_state = {
+                            "working_prompt": "",
+                            "conversation_id": state.get("conversation_id"),
+                            "user_id": state.get("user_id"),
+                            "scratch": scratch_updates,
+                            "state_tree": state_tree_updates,
+                            "route_to": route_to
+                        }
+                        handled_res = handler(action_state, result)
+                        if handled_res.get("working_prompt"):
+                            additional_messages.append(HumanMessage(content=handled_res["working_prompt"]))
+                        if handled_res.get("route_to"):
+                            route_to = handled_res["route_to"]
+                        if handled_res.get("state_tree"):
+                            state_tree_updates = handled_res["state_tree"]
+                    except Exception as e:
+                        logger.error(f"Error running schema action handler for {schema_cls_name}: {e}")
 
         # Refresh state_tree in monologue entry
         monologue_entry["state_tree"] = state_tree_updates

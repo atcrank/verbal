@@ -399,8 +399,23 @@ def _tool_list_files(params: ListFilesArgs, workspace_dir: str) -> str:
     except Exception as e:
         return f"\n\n[LIST_FILES Error]\nFailed to list directory: {str(e)}"
 
+def _resolve_state_user(state: dict):
+    if not isinstance(state, dict):
+        return None
+    user = state.get("user")
+    if not user and state.get("user_id"):
+        from django.contrib.auth.models import User
+        user = User.objects.filter(id=state.get("user_id")).first()
+    return user
+
+
 def _tool_execute_script(params, workspace_dir: str) -> str:
     import requests
+    from .governance import ToolCapability, is_capability_clamped_by_host
+
+    clamped, clamp_reason = is_capability_clamped_by_host(ToolCapability.CODE_EXECUTION)
+    if clamped:
+        return f"\n\n[EXECUTE_SCRIPT Error]\nGovernance violation: {clamp_reason}"
 
     # Pass relative path from workspaces root to the sandbox
     filepath_val = getattr(params, 'filepath', None) or (params.get('filepath') if isinstance(params, dict) else "")
@@ -451,6 +466,18 @@ def _tool_execute_script(params, workspace_dir: str) -> str:
 
 
 def handle_execution_plan(state: dict, params) -> dict:
+    from .governance import is_schema_action_permitted
+
+    permitted, reason = is_schema_action_permitted("ExecutionPlan", _resolve_state_user(state))
+    if not permitted:
+        logger.warning(f"handle_execution_plan blocked by governance: {reason}")
+        state["working_prompt"] = (
+            state.get("working_prompt", "")
+            + f"\n\n[SYSTEM GOVERNANCE BLOCK]: Governance violation: {reason}\n"
+        )
+        state["route_to"] = "END"
+        return state
+
     if hasattr(params, "model_dump"):
         params = params.model_dump()
     elif hasattr(params, "dict"):
@@ -542,8 +569,16 @@ class PromptVariant(BaseModel):
 
 def create_prompt_variant(state: dict, llm_output: PromptVariant) -> dict:
     from django.utils import timezone
+    from metacognition.governance import is_schema_action_permitted
     from metacognition.models import ReasoningStep
     from llm_api.models import Conversation
+
+    permitted, reason = is_schema_action_permitted("PromptVariant", _resolve_state_user(state))
+    if not permitted:
+        logger.warning(f"create_prompt_variant blocked by governance: {reason}")
+        state["working_prompt"] = f"\n\n[SYSTEM: Governance violation: {reason}]\n"
+        state["route_to"] = "END"
+        return state
 
     step_id = getattr(llm_output, 'target_step_id', None)
     try:
@@ -647,7 +682,15 @@ class CognitiveBlueprintProposal(BaseModel):
 
 
 def handle_blueprint_proposal(state: dict, llm_output: CognitiveBlueprintProposal) -> dict:
+    from metacognition.governance import is_schema_action_permitted
     from metacognition.models import CognitiveBlueprint, ReasoningStep
+
+    permitted, reason = is_schema_action_permitted("CognitiveBlueprintProposal", _resolve_state_user(state))
+    if not permitted:
+        logger.warning(f"handle_blueprint_proposal blocked by governance: {reason}")
+        state["working_prompt"] = f"\n\n[SYSTEM: Governance violation: {reason}]\n"
+        state["route_to"] = "END"
+        return state
 
     try:
         bp, created = CognitiveBlueprint.objects.get_or_create(
@@ -754,6 +797,15 @@ def python_sandbox(state: dict, params: dict) -> dict:
     import requests
     import os
     from django.conf import settings
+    from .governance import ToolCapability, is_capability_clamped_by_host
+
+    clamped, clamp_reason = is_capability_clamped_by_host(ToolCapability.CODE_EXECUTION)
+    if clamped:
+        logger.warning(f"python_sandbox blocked by governance: {clamp_reason}")
+        return {
+            "working_prompt": f"\n\n[SYSTEM: Governance violation: {clamp_reason}]\n",
+            "route_to": "END",
+        }
     
     code = str(params.get("code", "")).strip()
     if code.startswith("```"):
