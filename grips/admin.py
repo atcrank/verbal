@@ -13,6 +13,7 @@ from .tasks import (
     task_digest_corpus_level_2,
     task_digest_corpus_level_3,
     task_export_okf,
+    task_elaborate_and_distinguish_concept,
 )
 from background_resources.models import Document
 
@@ -106,13 +107,32 @@ class _OKFWorkspaceExportAdminMixin:
         return super().changelist_view(request, extra_context=extra_context)
 
 
+@admin.action(description="✨ Elaborate & Distinguish Neighbors for selected concepts")
+def elaborate_and_distinguish_action(modeladmin, request, queryset):
+    """Admin action to enrich thin concepts and distinguish them from PGVector neighbors."""
+    count = 0
+    for node in queryset:
+        task_elaborate_and_distinguish_concept.enqueue(node.id)
+        count += 1
+    modeladmin.message_user(
+        request,
+        f"Queued neighbor-grounded elaboration for {count} concept(s).",
+        level=messages.SUCCESS,
+    )
+
+
 @admin.register(ConceptNode)
 class ConceptNodeAdmin(_OKFWorkspaceExportAdminMixin, admin.ModelAdmin):
     list_display = ('title', 'domain', 'slug', 'needs_linting', 'last_linted_at')
     list_filter = ('domain', 'needs_linting')
     search_fields = ('title', 'slug', 'focus_hint', 'narrative_content')
     prepopulated_fields = {'slug': ('title',)}
-    actions = [generate_narrative_action, lint_concepts_action, export_okf_workspace_action]
+    actions = [
+        generate_narrative_action,
+        elaborate_and_distinguish_action,
+        lint_concepts_action,
+        export_okf_workspace_action,
+    ]
     readonly_fields = ('rendered_narrative',)
     raw_id_fields = ('source_chunk', )
     

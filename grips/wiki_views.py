@@ -24,7 +24,12 @@ from grips.wiki_service import (
     get_graph_data,
     get_reading_list_analytics,
     get_synthesis_matrix_data,
+    inspect_concept_source_grounding,
+    apply_concept_grounding_decision,
+    get_wiki_sidebar_tree,
+    get_wiki_concept_children,
 )
+from grips.tasks import task_elaborate_and_distinguish_concept
 
 _resolve_wiki_rel_path = resolve_wiki_rel_path
 
@@ -97,6 +102,7 @@ def wiki_index(request):
         'domains': sorted(domains.items()),
         'total_concepts': sum(len(c) for c in domains.values()),
         'recent_activity': recent_activity,
+        'sidebar_tree': get_wiki_sidebar_tree(),
     }
     return render(request, 'grips/wiki/index.html', context)
 
@@ -108,7 +114,7 @@ def wiki_page(request, path=""):
     incoming backlinks, and a toggle button to enter Milkdown edit mode.
     """
     if not path or path.strip('/') == '':
-        return redirect('grips:wiki_index')
+        return redirect('wiki:index')
 
     try:
         rel_path = _resolve_wiki_rel_path(path)
@@ -118,12 +124,14 @@ def wiki_page(request, path=""):
 
     page_data = get_page_content_and_sha(rel_path)
     rendered_body_html = mark_safe(_render_wikilinks_html(page_data['body']))
+    active_slug = page_data.get('slug') or Path(rel_path).stem
 
     context = {
         'page': page_data,
         'rendered_body_html': rendered_body_html,
         'rel_path': rel_path,
-        'slug': page_data.get('slug') or Path(rel_path).stem,
+        'slug': active_slug,
+        'sidebar_tree': get_wiki_sidebar_tree(active_slug=active_slug),
     }
     return render(request, 'grips/wiki/page.html', context)
 
@@ -222,6 +230,7 @@ def wiki_history(request, path=""):
         'history': history,
         'selected_sha': selected_sha,
         'diff_output': diff_output,
+        'sidebar_tree': get_wiki_sidebar_tree(active_slug=Path(rel_path).stem),
     }
     return render(request, 'grips/wiki/history.html', context)
 
@@ -249,6 +258,7 @@ def wiki_activity(request):
         'selected_sha': selected_sha,
         'selected_file': selected_file,
         'diff_output': diff_output,
+        'sidebar_tree': get_wiki_sidebar_tree(),
     }
     return render(request, 'grips/wiki/activity.html', context)
 
@@ -268,6 +278,7 @@ def wiki_graph(request):
         'mode': mode,
         'graph_data': graph_data,
         'graph_data_json': mark_safe(json.dumps(graph_data)),
+        'sidebar_tree': get_wiki_sidebar_tree(),
     }
     return render(request, 'grips/wiki/graph.html', context)
 
@@ -291,6 +302,7 @@ def wiki_reading_list(request):
     acquisition wishlist for missing PDFs, and concept coverage statistics.
     """
     data = get_reading_list_analytics()
+    data['sidebar_tree'] = get_wiki_sidebar_tree()
     return render(request, 'grips/wiki/research_reading.html', data)
 
 
@@ -300,5 +312,83 @@ def wiki_synthesis_matrix(request):
     Literature synthesis cross-tabulation: documents vs core concepts coverage grid.
     """
     data = get_synthesis_matrix_data()
+    data['sidebar_tree'] = get_wiki_sidebar_tree()
     return render(request, 'grips/wiki/synthesis_matrix.html', data)
+
+
+def wiki_tree_children(request, concept_id: int):
+    """Lazy-loads INCLUDES child concepts for the /wiki/ explorer sidebar."""
+    active_slug = request.GET.get('active', '').strip() or None
+    nodes = get_wiki_concept_children(concept_id, active_slug=active_slug)
+    return render(request, 'grips/wiki/partials/sidebar_tree_nodes.html', {'nodes': nodes})
+
+
+def wiki_source_passage(request, slug: str):
+    """JSON endpoint inspecting ConceptNode source_chunk grounding and candidate RAGChunks."""
+    data = inspect_concept_source_grounding(slug)
+    status_code = 200 if data.get('exists') else 404
+    return JsonResponse(data, status=status_code)
+
+
+@require_http_methods(["POST"])
+def wiki_grounding_action(request, slug: str):
+    """Executes one of the 3 epistemic grounding decisions: reground, flag_citation, or delete."""
+    try:
+        payload = json.loads(request.body.decode('utf-8')) if request.body else {}
+    except Exception:
+        return HttpResponseBadRequest("Invalid JSON body.")
+
+    action = str(payload.get('action') or '').strip()
+    chunk_id = payload.get('chunk_id')
+    user_name = (
+        request.user.get_full_name() or request.user.username
+        if request.user.is_authenticated
+        else "Wiki Reviewer"
+    )
+    user_email = (
+        request.user.email
+        if request.user.is_authenticated and request.user.email
+        else "wiki@verbal.local"
+    )
+    res = apply_concept_grounding_decision(
+        slug=slug,
+        action=action,
+        chunk_id=chunk_id,
+        author_name=user_name,
+        author_email=user_email,
+    )
+    code = res.pop('status_code', 200 if res.get('success') else 400)
+    return JsonResponse(res, status=code)
+
+
+@require_http_methods(["POST"])
+def wiki_elaborate_concept(request, slug: str):
+    """Queues task_elaborate_and_distinguish_concept with an optional reader question."""
+    from grips.models import ConceptNode
+
+    node = ConceptNode.objects.filter(slug__iexact=slug).first()
+    if node is None:
+        return JsonResponse({'success': False, 'error': f"Concept '{slug}' not found in database."}, status=404)
+
+    question = ""
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode('utf-8'))
+            if isinstance(payload, dict):
+                question = str(payload.get('question') or '').strip()
+        except Exception:
+            question = ""
+
+    if question:
+        task_elaborate_and_distinguish_concept.enqueue(node.id, user_question=question)
+    else:
+        task_elaborate_and_distinguish_concept.enqueue(node.id)
+
+    return JsonResponse({
+        'success': True,
+        'concept_id': node.id,
+        'question': question,
+        'message': f"Queued clarification for '{node.title}'. Refresh shortly to view the updated entry & connections.",
+    })
+
 

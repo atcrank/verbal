@@ -485,3 +485,251 @@ def task_export_okf():
     out = io.StringIO()
     call_command('export_okf', stdout=out, stderr=out)
     return out.getvalue()
+
+
+class NeighborEdgeSpec(BaseModel):
+    target_slug: str = Field(
+        description="Exact slug of an existing neighbor ConceptNode listed in the prompt."
+    )
+    relationship_type: Literal['DEPENDS_ON', 'INCLUDES', 'EXEMPLIFIES', 'RELATED_TO'] = Field(
+        default="RELATED_TO",
+        description="One of the 4 canonical edge predicates. Use RELATED_TO for contrasts, incompatibilities, or misapplication boundaries.",
+    )
+    justification: str = Field(
+        description="Concrete rationale or specific distinction/scope boundary/misapplication warning relative to the neighbor."
+    )
+
+
+class ConceptElaborationDraft(BaseModel):
+    thought_process: str = Field(
+        description="Analyze the source passage and compare against listed neighbor concepts to identify genuine prerequisites, examples, and corrective scope boundaries."
+    )
+    narrative: str = Field(
+        description="Enriched Markdown explanation grounded in the source material, referencing relevant neighbor concepts via [[slug]]."
+    )
+    claims: List[StructuredClaim] = Field(
+        default_factory=list,
+        description="Atomic relational and boundary/misapplication claims using the 4 canonical predicates.",
+    )
+    neighbor_edges: List[NeighborEdgeSpec] = Field(
+        default_factory=list,
+        description="Edges to existing neighbor concepts where a concrete dependency, inclusion, example, or corrective boundary holds.",
+    )
+
+    @field_validator('narrative', mode='before')
+    @classmethod
+    def clean_narrative(cls, v):
+        if isinstance(v, list):
+            v = "\n\n".join(str(item) for item in v)
+        if isinstance(v, str):
+            v = v.replace('\\n', '\n').replace('/n', '\n')
+        return v
+
+
+DEFAULT_CONCEPT_CLARIFICATION_QUESTION = (
+    "Clarify the core mechanism, practical scope, and how this differs from closely related concepts or could be misapplied."
+)
+
+
+@task
+def task_elaborate_and_distinguish_concept(concept_id: int, user_question: str = "") -> str:
+    """
+    Enriches a ConceptNode narrative in response to a reader question or default
+    clarification prompt, recording nuanced scope/boundary claims and KnowledgeEdges
+    against both local and question-matched ConceptNodes (strictly preserving the
+    4 canonical KnowledgeEdge relationship types).
+    """
+    from django.db.models import Q
+    from pgvector.django import CosineDistance
+
+    try:
+        node = ConceptNode.objects.select_related('domain', 'source_chunk').get(id=concept_id)
+    except ConceptNode.DoesNotExist:
+        return f"ConceptNode {concept_id} not found."
+
+    effective_question = (user_question or "").strip() or DEFAULT_CONCEPT_CLARIFICATION_QUESTION
+    has_custom_question = bool((user_question or "").strip() and user_question.strip() != DEFAULT_CONCEPT_CLARIFICATION_QUESTION)
+
+    ai_service = service_registry.ai_service
+    rag_service = service_registry.rag_service
+
+    # 1. Gather grounded passage + supplemental RAG context (incorporating reader question)
+    passage_blocks = []
+    if node.source_chunk and node.source_chunk.text_content:
+        passage_blocks.append(f"[Primary Grounded Passage ({node.source_chunk.chunk_id})]:\n{node.source_chunk.text_content}")
+
+    if rag_service:
+        query_text = f"{node.title} {effective_question if has_custom_question else (node.focus_hint or '')}".strip()
+        try:
+            extra_chunks = rag_service.get_context(query_text, k=4)
+            for ch in extra_chunks:
+                txt = getattr(ch, "page_content", "") or ""
+                if txt and txt not in "\n".join(passage_blocks):
+                    passage_blocks.append(txt)
+        except Exception as exc:
+            logger.warning("Supplemental RAG lookup skipped during elaboration of %s: %s", node.slug, exc)
+
+    context_text = "\n\n---\n\n".join(passage_blocks) if passage_blocks else "(No indexed source chunks available; rely strictly on existing concept definition and neighbor graph.)"
+
+    # 2. Retrieve candidate ConceptNodes: question-matched (cross-domain allowed for distant connections) + local PGVector neighbors
+    neighbors: list[ConceptNode] = []
+    seen_ids = {node.id}
+
+    def _add_candidate(cand: ConceptNode):
+        if cand.id not in seen_ids:
+            seen_ids.add(cand.id)
+            neighbors.append(cand)
+
+    if has_custom_question:
+        # 2a. Explicit [[wikilink]] or keyword title/slug matches across ALL domains for distant connections
+        explicit_slugs = re.findall(r"\[\[([^\]]+)\]\]", effective_question)
+        if explicit_slugs:
+            for m_node in ConceptNode.objects.filter(slug__in=explicit_slugs).exclude(id=node.id)[:4]:
+                _add_candidate(m_node)
+
+        stopwords = {
+            "what", "when", "where", "which", "this", "that", "these", "those", "with", "from",
+            "into", "about", "does", "would", "could", "should", "clarify", "explain", "between",
+            "relate", "related", "difference", "differ", "differs", "concept", "concepts", "how",
+        }
+        kw_tokens = [
+            tok.lower()
+            for tok in re.findall(r"[A-Za-z0-9_-]{4,}", effective_question)
+            if tok.lower() not in stopwords
+        ][:5]
+        if kw_tokens:
+            kw_q = Q()
+            for tok in kw_tokens:
+                kw_q |= Q(title__icontains=tok) | Q(slug__icontains=tok)
+            for m_node in ConceptNode.objects.filter(kw_q).exclude(id__in=seen_ids)[:4]:
+                _add_candidate(m_node)
+
+        # 2b. Semantic PGVector search on the question across all domains
+        if rag_service and getattr(rag_service, "embeddings", None) is not None:
+            try:
+                q_vec = rag_service.embeddings.embed_query(effective_question)
+                for m_node in (
+                    ConceptNode.objects.exclude(id__in=seen_ids)
+                    .exclude(embedding__isnull=True)
+                    .annotate(distance=CosineDistance("embedding", q_vec))
+                    .order_by("distance")[:4]
+                ):
+                    _add_candidate(m_node)
+            except Exception as exc:
+                logger.warning("Question embedding lookup skipped for %s: %s", node.slug, exc)
+
+    neighbor_qs = ConceptNode.objects.filter(domain=node.domain).exclude(id__in=seen_ids)
+    if node.embedding is not None:
+        for local_nb in (
+            neighbor_qs.exclude(embedding__isnull=True)
+            .annotate(distance=CosineDistance('embedding', node.embedding))
+            .order_by('distance')[:5]
+        ):
+            _add_candidate(local_nb)
+    if len(neighbors) < 6:
+        for peer in ConceptNode.objects.filter(domain=node.domain).exclude(id__in=seen_ids)[: 6 - len(neighbors)]:
+            _add_candidate(peer)
+
+    neighbor_lines = []
+    valid_neighbor_map = {}
+    for nb in neighbors[:8]:
+        valid_neighbor_map[nb.slug] = nb
+        nb_summary = (nb.narrative_content or "").strip().replace("\n", " ")[:220]
+        neighbor_lines.append(f"- [[{nb.slug}]] ({nb.title}): {nb_summary}")
+    neighbors_block = "\n".join(neighbor_lines) if neighbor_lines else "(No neighbor concepts in domain yet.)"
+
+    prompt = f"""You are an authoritative domain ontologist updating and clarifying a wiki concept entry in '{node.domain.name}'.
+Write encyclopedic wiki prose directly—do NOT include conversational preambles ("Sure", "To answer your question").
+
+**Target Concept:** {node.title} (slug: `{node.slug}`)
+**Current Summary:** {node.narrative_content or '(empty)'}
+**Extraction Scope / Focus Hint:** {node.focus_hint or 'None'}
+
+**Reader Question / Clarification Request (MUST be addressed clearly in the updated entry):**
+{effective_question}
+
+**Source Material:**
+{context_text}
+
+**Candidate Concepts in Knowledge Graph (ONLY link or contrast against slugs from this list):**
+{neighbors_block}
+
+INSTRUCTIONS:
+1. Update `narrative` into a clear, informative Markdown entry (2-4 concise paragraphs or sections) that preserves faithful core content from the source material while directly resolving the **Reader Question / Clarification Request** above (including a `## Scope & Clarifications` section where helpful for distinctions, edge cases, or misapplication boundaries).
+2. Populate `claims` using ONLY the 4 predicates (`DEPENDS_ON`, `INCLUDES`, `EXEMPLIFIES`, `RELATED_TO`). Put specific boundary, contrast, or misapplication conditions in `object` with `predicate='RELATED_TO'`.
+3. Populate `neighbor_edges` ONLY for candidate slugs listed above where a genuine dependency (`DEPENDS_ON`), part-whole (`INCLUDES`), instantiation (`EXEMPLIFIES`), or corrective contrast/distant connection/scope boundary (`RELATED_TO` with a specific `justification`) exists. Omit unrelated concepts.
+"""
+
+    try:
+        draft = ai_service.generate_outline(
+            messages=prompt,
+            response_schema=ConceptElaborationDraft,
+            max_new_tokens=1500,
+        )
+        if isinstance(draft, dict):
+            if "error" in draft:
+                return f"Elaboration failed for {node.title}: {draft.get('details', draft['error'])}"
+            draft = ConceptElaborationDraft.model_validate(draft)
+        elif isinstance(draft, str):
+            draft = ConceptElaborationDraft.model_validate_json(draft)
+    except Exception as exc:
+        logger.error("Elaboration failed for ConceptNode %s: %s", node.id, exc)
+        return f"Failed to elaborate '{node.title}': {exc}"
+
+    if draft.narrative and draft.narrative.strip():
+        node.narrative_content = draft.narrative.strip()
+    if draft.claims:
+        node.structured_claims = [c.model_dump() for c in draft.claims]
+    node.save(update_fields=['narrative_content', 'structured_claims'])
+
+    edges_saved = 0
+    valid_rel_types = {c[0] for c in KnowledgeEdge.RelationshipTypes.choices}
+    for spec in draft.neighbor_edges:
+        target = valid_neighbor_map.get(spec.target_slug)
+        if not target or target.id == node.id:
+            continue
+        rel_type = spec.relationship_type if spec.relationship_type in valid_rel_types else KnowledgeEdge.RelationshipTypes.RELATED_TO
+        KnowledgeEdge.objects.update_or_create(
+            source=node,
+            target=target,
+            relationship_type=rel_type,
+            defaults={'justification': spec.justification.strip()},
+        )
+        edges_saved += 1
+
+    # Sync existing OKF Markdown file on disk if already materialized
+    try:
+        from grips.wiki_service import get_wiki_root, resolve_wiki_rel_path, save_and_commit_page, format_frontmatter_and_body
+        wiki_root = get_wiki_root().resolve()
+        if wiki_root.is_dir():
+            rel = resolve_wiki_rel_path(node.slug)
+            disk_file = wiki_root / rel
+            if disk_file.is_file():
+                fm = {
+                    'type': 'concept',
+                    'title': node.title,
+                    'domain': node.domain.name if node.domain else None,
+                    'slug': node.slug,
+                }
+                if node.focus_hint:
+                    fm['focus_hint'] = node.focus_hint
+                if node.structured_claims:
+                    fm['claims'] = node.structured_claims
+                body_lines = [f"# {node.title}", "", node.narrative_content or ""]
+                out_edges = list(KnowledgeEdge.objects.filter(source=node).select_related('target'))
+                if out_edges:
+                    body_lines.extend(["", "## Graph Links", ""])
+                    for e in out_edges:
+                        just = f" ({e.justification})" if e.justification else ""
+                        body_lines.append(f"- **{e.relationship_type}:** [[{e.target.slug}]]{just}")
+                save_and_commit_page(
+                    rel_path=rel,
+                    content=format_frontmatter_and_body(fm, "\n".join(body_lines)),
+                    author_name="Verbal Concept Elaborator",
+                    author_email="okf@verbal.local",
+                    message=f"Elaborate & distinguish '{node.slug}'",
+                )
+    except Exception as exc:
+        logger.warning("Optional OKF sync after elaboration skipped for %s: %s", node.slug, exc)
+
+    return f"Elaborated '{node.title}' ({len(node.structured_claims or [])} claims, {edges_saved} neighbor edges)."

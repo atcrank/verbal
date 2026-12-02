@@ -909,6 +909,392 @@ class WS49WikiRenderingAndStaticAssetsTests(TestCase):
                 self.assertIn("Human curated commentary.", ref_files[0].read_text(encoding="utf-8"))
 
 
+class WS50WikiProvenanceGroundingAndSidebarTests(TestCase):
+    """
+    Regression suite for WS50:
+    1. Level-1 chunk concept compact source card vs Document page missing-PDF detection + Focus Hint popover.
+    2. Unified Outgoing/Incoming Concept Connections + OKF abstract/derived deduplication + <details> relational statements.
+    3. Epistemic Source Grounding Inspector (admitting missing source_chunk + 3 user decisions: reground, flag_citation, delete).
+    4. Neighbor-grounded task_elaborate_and_distinguish_concept using the 4 canonical KnowledgeEdge types.
+    5. Persistent collapsible /wiki/ Domain -> Root -> INCLUDES sidebar tree with active lineage auto-expansion.
+    """
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from background_resources.models import Document, RAGChunk
+        from grips.models import ConceptNode, Domain, KnowledgeEdge
+
+        self.user = User.objects.create_superuser(
+            username="ws50_editor",
+            email="ws50@verbal.local",
+            password="password123",
+        )
+        self.domain = Domain.objects.create(name="Causal Inference", description="Observational & experimental designs")
+        self.doc = Document.objects.create(
+            title="Teaching Statistical Inference for Causal Experiments",
+            author="D. Rubin",
+            file=SimpleUploadedFile("rubin_missing.pdf", b"%PDF-1.4 temp", content_type="application/pdf"),
+        )
+        # Simulate deleted underlying PDF file on disk while DB Document row remains
+        if self.doc.file and self.doc.file.storage.exists(self.doc.file.name):
+            self.doc.file.storage.delete(self.doc.file.name)
+
+        self.doc_root_node = ConceptNode.objects.create(
+            domain=self.domain,
+            slug=f"doc-{self.doc.id}-teaching-statistical-inference",
+            title=f"Doc: {self.doc.title}",
+            narrative_content="Overview of randomized and observational causal designs.",
+        )
+        self.chunk_node = ConceptNode.objects.create(
+            domain=self.domain,
+            slug=f"doc-{self.doc.id}-c9-subclassification-and-rbe",
+            title="Subclassification and Randomized Block Experiment (RBE)",
+            focus_hint="From Doc: Teaching Statistical Inference - Methods for structuring observational data.",
+            narrative_content="Subclasses of propensity scores recreate a Randomized Block Experiment.",
+            embedding=[0.2] * 384,
+        )
+        self.neighbor_node = ConceptNode.objects.create(
+            domain=self.domain,
+            slug="propensity-score-matching",
+            title="Propensity Score Matching",
+            narrative_content="Pairs treated and control units with similar conditional treatment probabilities.",
+            embedding=[0.21] * 384,
+        )
+        KnowledgeEdge.objects.create(
+            source=self.doc_root_node,
+            target=self.chunk_node,
+            relationship_type=KnowledgeEdge.RelationshipTypes.INCLUDES,
+            justification="Level 1 Extended TOC Extraction",
+        )
+        KnowledgeEdge.objects.create(
+            source=self.chunk_node,
+            target=self.neighbor_node,
+            relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+            justification="Misapplied when overlap/positivity fails across propensity subclasses.",
+        )
+
+        self.candidate_chunk = RAGChunk.objects.create(
+            chunk_id="ws50-cand-chunk-9",
+            text_content=(
+                "When propensity scores take many values, creating 5-10 subclasses on the estimated "
+                "propensity score mimics a Randomized Block Experiment (RBE) if overlap holds."
+            ),
+            metadata={"document_id": self.doc.id, "section": "Section 4.2: Subclassification"},
+            embedding=[0.2] * 384,
+        )
+
+    def test_chunk_concept_header_vs_missing_pdf_document_and_focus_popover(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "grips_okf"
+            with patch("grips.wiki_service.get_wiki_root", return_value=wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=wiki_root):
+                # 1. Level-1 chunk concept page uses compact upper-right Wikipedia infobox (no raw .md path, no "Concept" badge, no Author/PDF clutter)
+                res = self.client.get(f"/wiki/{self.chunk_node.slug}/")
+                self.assertEqual(res.status_code, 200)
+                html = res.content.decode("utf-8")
+                self.assertIn('class="wiki-infobox"', html)
+                self.assertNotIn("Full Document in Library", html)
+                self.assertNotIn("Full PDF Available", html)
+                self.assertNotIn("Authors</div>", html)
+                self.assertNotIn("Open Library PDF", html)
+                self.assertNotIn("📄 Concept", html)
+                self.assertNotIn("📜 Revision History", html)
+                self.assertNotIn(f"<span>concepts/causal-inference/derived/{self.chunk_node.slug}.md</span>", html)
+                # Actions are buttons (Edit Page, Question / Clarify) with pre-filled default question; metadata are hyperlinks
+                self.assertIn("Question / Clarify", html)
+                self.assertIn('id="question-clarify-input"', html)
+                self.assertIn("Teaching Statistical Inference for Causal Experiments", html)
+                self.assertIn("chunk 9", html)
+                self.assertNotIn("§", html)
+                self.assertNotIn("💡", html)
+                self.assertIn("Origin &amp; Scope", html)
+                self.assertIn("Methods for structuring observational data", html)
+                self.assertIn("Revision</div>", html)
+
+                # 2. Actual Document page detects missing PDF on disk honestly inside infobox
+                doc_res = self.client.get(f"/wiki/doc-{self.doc.id}/")
+                self.assertEqual(doc_res.status_code, 200)
+                doc_html = doc_res.content.decode("utf-8")
+                self.assertNotIn("Open Library PDF", doc_html)
+                self.assertNotIn("Full PDF Available", doc_html)
+                self.assertIn("PDF File Missing", doc_html)
+
+    def test_unified_connections_okf_deduplication_and_relational_details_block(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from django.core.management import call_command
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "grips_okf"
+            # Plant a stale duplicate file in abstract/ for a doc-* derived node
+            stale_dir = wiki_root / "concepts" / "causal-inference" / "abstract"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            stale_file = stale_dir / f"{self.doc_root_node.slug}.md"
+            stale_file.write_text("# Stale Duplicate\n\n- **INCLUDES:** [[" + self.chunk_node.slug + "]]\n", encoding="utf-8")
+
+            with patch("grips.wiki_service.get_wiki_root", return_value=wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=wiki_root):
+                call_command("export_okf")
+                # Stale abstract/ duplicate must be removed when derived/ canonical file is written
+                self.assertFalse(stale_file.exists())
+
+                res = self.client.get(f"/wiki/{self.chunk_node.slug}/")
+                self.assertEqual(res.status_code, 200)
+                html = res.content.decode("utf-8")
+                # Unified Concept Connections places Incoming (&larr;) on the LEFT and Outgoing (&rarr;) on the RIGHT
+                self.assertIn("Concept Connections", html)
+                self.assertIn("&larr; Incoming", html)
+                self.assertIn("&rarr; Outgoing", html)
+                self.assertLess(html.index("&larr; Incoming"), html.index("&rarr; Outgoing"))
+                self.assertIn("Propensity Score Matching", html)
+                self.assertIn("Misapplied when overlap/positivity fails", html)
+                # Collapsible <details> block for Concept Position & Scope Statements + Source Passage trigger
+                self.assertIn("Concept Position &amp; Scope", html)
+                self.assertIn("Inspect Source Passage", html)
+                # Same-domain concept connection ('propensity-score-matching') renders NO 'Concept' badge or § symbol
+                self.assertNotIn("💡", html)
+                self.assertNotIn(">Concept<", html)
+                self.assertNotIn("§", html)
+                self.assertIn(">Document<", html)
+
+                # Verify provenance badges on a synthesized concept receiving multiple chunk readings + cross-domain link
+                from grips.models import ConceptNode, Domain, KnowledgeEdge
+                other_dom = Domain.objects.create(name="Econometrics", description="Panel & IV methods")
+                cross_node = ConceptNode.objects.create(
+                    domain=other_dom,
+                    slug="panel-fixed-effects",
+                    title="Panel Fixed Effects",
+                    narrative_content="Within-unit demeaning eliminates time-invariant confounding.",
+                )
+                second_chunk_node = ConceptNode.objects.create(
+                    domain=self.domain,
+                    slug=f"doc-{self.doc.id}-c12-covariate-balance-diagnostics",
+                    title="Covariate Balance Diagnostics",
+                    narrative_content="Check standardized mean differences within propensity subclasses.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=self.chunk_node,
+                    target=self.neighbor_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.INCLUDES,
+                    justification="Uses propensity score balance checks.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=second_chunk_node,
+                    target=self.neighbor_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+                    justification="Assesses post-matching balance.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=self.neighbor_node,
+                    target=cross_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+                    justification="Alternative longitudinal strategy under time-invariant unobservables.",
+                )
+
+                synth_res = self.client.get(f"/wiki/{self.neighbor_node.slug}/")
+                self.assertEqual(synth_res.status_code, 200)
+                synth_html = synth_res.content.decode("utf-8")
+                # Cross-domain outgoing link shows domain name; same-doc incoming chunks show short handle + chunk disambiguation
+                self.assertIn("Econometrics", synth_html)
+                self.assertIn("Rubin (chunk 9)", synth_html)
+                self.assertIn("Rubin (chunk 12)", synth_html)
+                self.assertNotIn("§", synth_html)
+
+    def test_source_grounding_inspector_admits_missing_chunk_and_supports_all_three_decisions(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from grips.models import ConceptNode
+
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "grips_okf"
+            with patch("grips.wiki_service.get_wiki_root", return_value=wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=wiki_root):
+                # 1. Inspect missing source_chunk -> admits missing, surfaces best candidate chunk
+                inspect_res = self.client.get(f"/wiki/api/source-passage/{self.chunk_node.slug}/")
+                self.assertEqual(inspect_res.status_code, 200)
+                data = inspect_res.json()
+                self.assertFalse(data["is_grounded"])
+                self.assertIn("missing", data["status_message"].lower())
+                self.assertEqual(data["candidate_chunk"]["chunk_id"], "ws50-cand-chunk-9")
+
+                # 2. Decision 3: Suspend & flag needs_citation
+                flag_res = self.client.post(
+                    f"/wiki/api/grounding/{self.chunk_node.slug}/",
+                    data=json.dumps({"action": "flag_citation"}),
+                    content_type="application/json",
+                )
+                self.assertEqual(flag_res.status_code, 200)
+                self.chunk_node.refresh_from_db()
+                self.assertIn("needs_citation", self.chunk_node.issue_flags)
+
+                # 3. Decision 1: Re-ground on candidate chunk -> sets source_chunk & clears needs_citation
+                reground_res = self.client.post(
+                    f"/wiki/api/grounding/{self.chunk_node.slug}/",
+                    data=json.dumps({"action": "reground", "chunk_id": "ws50-cand-chunk-9"}),
+                    content_type="application/json",
+                )
+                self.assertEqual(reground_res.status_code, 200)
+                self.chunk_node.refresh_from_db()
+                self.assertEqual(self.chunk_node.source_chunk_id, self.candidate_chunk.id)
+                self.assertNotIn("needs_citation", self.chunk_node.issue_flags)
+
+                # Subsequent inspection shows grounded verbatim passage
+                grounded_res = self.client.get(f"/wiki/api/source-passage/{self.chunk_node.slug}/")
+                self.assertTrue(grounded_res.json()["is_grounded"])
+
+                # 4. Decision 2: Delete hallucinated/unverified concept
+                hallucinated = ConceptNode.objects.create(
+                    domain=self.domain,
+                    slug="hallucinated-estimator",
+                    title="Hallucinated Estimator",
+                    narrative_content="Unsupported claim.",
+                )
+                del_res = self.client.post(
+                    f"/wiki/api/grounding/{hallucinated.slug}/",
+                    data=json.dumps({"action": "delete"}),
+                    content_type="application/json",
+                )
+                self.assertEqual(del_res.status_code, 200)
+                self.assertFalse(ConceptNode.objects.filter(id=hallucinated.id).exists())
+
+    def test_elaborate_and_distinguish_uses_neighbors_and_4_canonical_edge_types(self):
+        import json
+        from unittest.mock import MagicMock, patch
+        from grips.models import ConceptNode, Domain, KnowledgeEdge
+        from grips.tasks import ConceptElaborationDraft, NeighborEdgeSpec, StructuredClaim, task_elaborate_and_distinguish_concept
+
+        self.chunk_node.source_chunk = self.candidate_chunk
+        self.chunk_node.save(update_fields=["source_chunk"])
+
+        other_domain = Domain.objects.create(name="Bayesian Modeling", description="Hierarchical models")
+        distant_node = ConceptNode.objects.create(
+            domain=other_domain,
+            slug="partial-pooling-shrinkage",
+            title="Partial Pooling Shrinkage",
+            narrative_content="Hierarchical variance borrowing across sparse strata.",
+        )
+
+        custom_q = "How does subclassification behave in sparse strata compared to [[partial-pooling-shrinkage]]?"
+        self.client.force_login(self.user)
+        with patch("grips.wiki_views.task_elaborate_and_distinguish_concept") as mock_task:
+            # 1. Default click-through (no custom body)
+            post_res = self.client.post(f"/wiki/api/elaborate/{self.chunk_node.slug}/")
+            self.assertEqual(post_res.status_code, 200)
+            mock_task.enqueue.assert_called_once_with(self.chunk_node.id)
+
+            mock_task.reset_mock()
+            # 2. Custom reader question submitted from Question / Clarify input
+            q_res = self.client.post(
+                f"/wiki/api/elaborate/{self.chunk_node.slug}/",
+                data=json.dumps({"question": custom_q}),
+                content_type="application/json",
+            )
+            self.assertEqual(q_res.status_code, 200)
+            mock_task.enqueue.assert_called_once_with(self.chunk_node.id, user_question=custom_q)
+
+        captured_prompts = []
+
+        def fake_outline(messages, response_schema=None, **kwargs):
+            captured_prompts.append(str(messages))
+            return ConceptElaborationDraft(
+                thought_process="Address sparse strata question against partial pooling and propensity score matching.",
+                narrative=(
+                    "## Subclassification Mechanism\n\n"
+                    "Stratifying units into 5-10 propensity score subclasses approximates a Randomized Block Experiment "
+                    "within each stratum while retaining full sample visibility.\n\n"
+                    "## Scope & Misapplication Boundaries\n\n"
+                    "Unlike [[propensity-score-matching]], subclassification retains unmatched units within strata, "
+                    "but in sparse strata lacks variance borrowing compared to [[partial-pooling-shrinkage]]."
+                ),
+                claims=[
+                    StructuredClaim(
+                        predicate="EXEMPLIFIES",
+                        subject="Propensity Score Subclassification",
+                        object="Randomized Block Approximation",
+                    ),
+                    StructuredClaim(
+                        predicate="RELATED_TO",
+                        subject="Propensity Score Subclassification",
+                        object="Misapplied when extreme strata violate positivity/overlap",
+                    ),
+                ],
+                neighbor_edges=[
+                    NeighborEdgeSpec(
+                        target_slug=self.neighbor_node.slug,
+                        relationship_type="RELATED_TO",
+                        justification="Contrasts with pair matching: retains full sample across strata rather than discarding unmatched controls, but shares positivity requirements.",
+                    ),
+                    NeighborEdgeSpec(
+                        target_slug=distant_node.slug,
+                        relationship_type="RELATED_TO",
+                        justification="In sparse propensity subclasses, unpooled stratum estimates suffer higher variance than hierarchical partial pooling.",
+                    ),
+                ],
+            )
+
+        mock_ai = MagicMock()
+        mock_ai.generate_outline.side_effect = fake_outline
+        mock_rag = MagicMock()
+        mock_rag.embeddings = None
+        mock_rag.get_context.return_value = []
+
+        with patch("grips.tasks.service_registry") as mock_reg:
+            mock_reg.ai_service = mock_ai
+            mock_reg.rag_service = mock_rag
+            res_msg = task_elaborate_and_distinguish_concept.func(self.chunk_node.id, user_question=custom_q)
+
+        self.assertIn("Elaborated", res_msg)
+        self.assertIn(custom_q, captured_prompts[0])
+        self.assertIn("partial-pooling-shrinkage", captured_prompts[0])
+        self.assertIn("propensity-score-matching", captured_prompts[0])
+        self.chunk_node.refresh_from_db()
+        self.assertIn("Scope & Misapplication Boundaries", self.chunk_node.narrative_content)
+        self.assertEqual(len(self.chunk_node.structured_claims), 2)
+        edge = KnowledgeEdge.objects.get(
+            source=self.chunk_node,
+            target=self.neighbor_node,
+            relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+        )
+        self.assertIn("Contrasts with pair matching", edge.justification)
+        distant_edge = KnowledgeEdge.objects.get(
+            source=self.chunk_node,
+            target=distant_node,
+            relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+        )
+        self.assertIn("sparse propensity subclasses", distant_edge.justification)
+
+    def test_wiki_sidebar_tree_auto_expands_active_lineage_and_loads_children(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "grips_okf"
+            with patch("grips.wiki_service.get_wiki_root", return_value=wiki_root), \
+                 patch("grips.wiki_views.get_wiki_root", return_value=wiki_root):
+                page_res = self.client.get(f"/wiki/{self.chunk_node.slug}/")
+                self.assertEqual(page_res.status_code, 200)
+                html = page_res.content.decode("utf-8")
+                self.assertIn('id="wiki-explorer-sidebar"', html)
+                self.assertIn("Causal Inference", html)
+                self.assertIn("Teaching Statistical Inference", html)
+                self.assertIn("wiki-tree-active", html)
+
+                children_res = self.client.get(f"/wiki/api/tree-children/{self.doc_root_node.id}/")
+                self.assertEqual(children_res.status_code, 200)
+                self.assertIn("Subclassification and Randomized Block Experiment", children_res.content.decode("utf-8"))
+
+
+
 
 
 

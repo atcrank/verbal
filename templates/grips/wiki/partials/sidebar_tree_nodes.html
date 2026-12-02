@@ -1,0 +1,38 @@
+{% if not nodes %}
+    <div style="font-size: 0.74rem; color: var(--text-muted); padding: 3px 0; font-style: italic;">No sub-concepts.</div>
+{% else %}
+    {% for node in nodes %}
+        <div class="wiki-tree-node {% if node.is_active %}wiki-tree-active{% endif %}">
+            {% if node.has_children %}
+                <details class="wiki-tree-details" data-concept-id="{{ node.id }}" {% if node.is_expanded %}open data-loaded="true"{% endif %}>
+                    <summary class="wiki-tree-summary">
+                        <span class="wiki-tree-caret" title="Expand or collapse sub-concepts">▸</span>
+                        <a href="/wiki/{{ node.slug }}/" class="wiki-tree-link {% if node.is_active %}active{% endif %}" onclick="event.stopPropagation();">
+                            {{ node.title }}
+                        </a>
+                        {% if node.short_badge %}
+                            <span class="wiki-tree-badge">{{ node.short_badge }}</span>
+                        {% endif %}
+                    </summary>
+                    <div class="wiki-tree-children" id="wiki-tree-children-{{ node.id }}">
+                        {% if node.is_expanded %}
+                            {% include "grips/wiki/partials/sidebar_tree_nodes.html" with nodes=node.children %}
+                        {% else %}
+                            <div style="font-size: 0.72rem; color: var(--text-muted); padding: 2px 0;">Loading...</div>
+                        {% endif %}
+                    </div>
+                </details>
+            {% else %}
+                <div class="wiki-tree-leaf">
+                    <span class="wiki-tree-bullet">&bull;</span>
+                    <a href="/wiki/{{ node.slug }}/" class="wiki-tree-link {% if node.is_active %}active{% endif %}">
+                        {{ node.title }}
+                    </a>
+                    {% if node.short_badge %}
+                        <span class="wiki-tree-badge">{{ node.short_badge }}</span>
+                    {% endif %}
+                </div>
+            {% endif %}
+        </div>
+    {% endfor %}
+{% endif %}
