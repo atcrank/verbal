@@ -5,112 +5,123 @@
 
 {% block extra_head %}
 <style>
-    /* Breadcrumb and Header */
-    .page-header {
-        margin-bottom: 2rem;
-        padding-bottom: 1.25rem;
+    /* Wikipedia-Style Upper-Right Article Meta Infobox */
+    .wiki-infobox {
+        float: right;
+        width: 280px;
+        margin: 0 0 1.25rem 1.5rem;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        padding: 0.75rem 0.9rem;
+        font-size: 0.82rem;
+        line-height: 1.45;
+        color: var(--text-secondary);
+        z-index: 10;
+    }
+    .markdown-body > h1:first-child {
+        margin-top: 0;
+    }
+    .markdown-body h1, .markdown-body h2 {
+        overflow: hidden;
+    }
+    @media (max-width: 768px) {
+        .wiki-infobox {
+            float: none;
+            width: 100%;
+            margin: 0 0 1.25rem 0;
+        }
+    }
+    .wiki-infobox-actions {
+        display: flex;
+        gap: 0.45rem;
+        flex-wrap: wrap;
+        padding-bottom: 0.65rem;
+        margin-bottom: 0.6rem;
         border-bottom: 1px solid var(--border-color);
     }
-    .breadcrumb {
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
-        font-size: 0.85rem;
+    .wiki-infobox-actions .btn {
+        flex: 1 1 auto;
+        justify-content: center;
+        padding: 0.32rem 0.6rem;
+        font-size: 0.78rem;
+    }
+    .wiki-infobox-rows {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        column-gap: 0.65rem;
+        row-gap: 0.35rem;
+        align-items: baseline;
+    }
+    .wiki-infobox-label {
         color: var(--text-muted);
-        margin-bottom: 0.75rem;
+        font-weight: 600;
+        font-size: 0.76rem;
+        white-space: nowrap;
     }
-    .breadcrumb a {
-        color: var(--text-secondary);
+    .wiki-infobox-val {
+        color: var(--text-primary);
+        min-width: 0;
+        word-break: break-word;
+    }
+    .infobox-link {
+        color: var(--link-color);
         text-decoration: none;
     }
-    .breadcrumb a:hover { color: var(--accent-primary); }
-
-    .header-meta-row {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 1rem;
-        margin-top: 0.5rem;
+    .infobox-link:hover {
+        text-decoration: underline;
     }
-
-    .meta-badges {
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
-        flex-wrap: wrap;
+    .infobox-muted {
+        color: var(--text-muted);
+        font-size: 0.76rem;
     }
-
-    .badge-tag {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.25rem;
-        font-size: 0.75rem;
-        padding: 3px 8px;
-        border-radius: 6px;
-        background-color: var(--bg-surface);
-        border: 1px solid var(--border-color);
-        color: var(--text-secondary);
-    }
-
-    .badge-domain {
-        background-color: rgba(99, 102, 241, 0.15);
-        border-color: rgba(99, 102, 241, 0.35);
-        color: #a5b4fc;
-        font-weight: 500;
-    }
-
-    .badge-sha {
-        font-family: monospace;
-        color: var(--accent-teal);
-        text-decoration: none;
-    }
-    .badge-sha:hover { text-decoration: underline; }
-
-    /* Subtle Origin & Scope Popover */
-    details.origin-popover {
-        position: relative;
-        display: inline-block;
-    }
-    details.origin-popover > summary {
+    details.infobox-disclosure > summary {
         list-style: none;
         cursor: pointer;
         user-select: none;
     }
-    details.origin-popover > summary::-webkit-details-marker { display: none; }
-    .origin-popover-card {
-        position: absolute;
-        top: calc(100% + 6px);
-        left: 0;
-        z-index: 60;
-        width: min(420px, 85vw);
-        background: var(--bg-surface);
-        border: 1px solid var(--border-highlight);
-        border-radius: var(--radius-md);
-        box-shadow: var(--shadow-lg);
-        padding: 0.85rem 1rem;
-        font-size: 0.83rem;
+    details.infobox-disclosure > summary::-webkit-details-marker { display: none; }
+    .infobox-disclosure-body {
+        margin-top: 0.35rem;
+        padding: 0.45rem 0.55rem;
+        background: rgba(15, 23, 42, 0.55);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        font-size: 0.77rem;
         color: var(--text-secondary);
-        line-height: 1.5;
     }
 
-    /* Compact Source Document Strip for Level-1 Chunk Concepts */
-    .source-doc-strip {
-        margin-top: 0.85rem;
-        padding: 0.6rem 0.95rem;
-        background: rgba(99, 102, 241, 0.08);
-        border: 1px solid rgba(99, 102, 241, 0.25);
-        border-radius: var(--radius-md);
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 0.65rem;
-        font-size: 0.88rem;
+    /* Inline Question / Clarify Drawer */
+    .question-clarify-panel {
+        display: none;
+        margin-bottom: 0.65rem;
+        padding-bottom: 0.65rem;
+        border-bottom: 1px solid var(--border-color);
+    }
+    .question-clarify-panel.open {
+        display: block;
+    }
+    .question-clarify-textarea {
+        width: 100%;
+        background: var(--bg-card);
+        color: var(--text-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        padding: 0.45rem 0.55rem;
+        font-family: inherit;
+        font-size: 0.8rem;
+        line-height: 1.4;
+        resize: vertical;
+        margin-top: 0.3rem;
+    }
+    .question-clarify-textarea:focus {
+        outline: none;
+        border-color: var(--accent-primary);
     }
 
     /* Collapsible Concept Position & Scope Details Block */
     details.scope-details {
+        clear: both;
         margin-top: 1.5rem;
         background: var(--bg-surface);
         border: 1px solid var(--border-color);
@@ -251,8 +262,21 @@
         display: none;
     }
 
+    .badge-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        font-size: 0.72rem;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background-color: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        color: var(--text-secondary);
+    }
+
     /* Backlinks Section */
     .backlinks-section {
+        clear: both;
         margin-top: 3.5rem;
         padding-top: 2rem;
         border-top: 1px solid var(--border-color);
@@ -324,146 +348,116 @@
 {% block content %}
 <div class="page-wrapper">
 
-    <!-- Page Header & Metadata -->
-    <div class="page-header">
-        <div class="breadcrumb">
-            <a href="{% url 'wiki:index' %}">Wiki</a>
-            <span>/</span>
-            <span>{{ rel_path }}</span>
-        </div>
-
-        <div class="header-meta-row">
-            <div class="meta-badges">
-                {% if page.is_reference %}
-                    {% if page.is_full_document %}
-                    <span class="badge-tag" style="background: rgba(16, 185, 129, 0.15); border-color: rgba(16, 185, 129, 0.4); color: #34d399; font-weight: 500;">🟢 Full Document in Library</span>
-                    {% elif page.pdf_missing %}
-                    <span class="badge-tag" style="background: rgba(244, 63, 94, 0.15); border-color: rgba(244, 63, 94, 0.4); color: #fda4af; font-weight: 500;">⚠️ PDF File Missing on Disk</span>
-                    {% else %}
-                    <span class="badge-tag" style="background: rgba(245, 158, 11, 0.15); border-color: rgba(245, 158, 11, 0.4); color: #fbbf24; font-weight: 500;">🟡 Cited Reference (Not Ingested)</span>
-                    {% endif %}
-                {% endif %}
-                {% if page.frontmatter.domain %}
-                <span class="badge-tag badge-domain">🏷️ {{ page.frontmatter.domain }}</span>
-                {% endif %}
-                {% if page.role_info and page.role_info.short_badge %}
-                <span class="badge-tag">{{ page.role_info.short_badge }}</span>
-                {% else %}
-                <span class="badge-tag">📄 {{ page.frontmatter.type|default:"concept"|title }}</span>
-                {% endif %}
-                {% if 'needs_citation' in page.issue_flags %}
-                <span class="badge-tag" style="background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.4); color: #fcd34d;">⚠️ Needs Citation</span>
-                {% endif %}
-                {% if page.frontmatter.focus_hint or page.source_document %}
-                <details class="origin-popover">
-                    <summary class="badge-tag" title="Where did this summary come from?">
-                        <span>ℹ️ Origin &amp; Scope</span>
-                    </summary>
-                    <div class="origin-popover-card">
-                        <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 0.35rem;">Extraction Provenance &amp; Scope</div>
-                        {% if page.frontmatter.focus_hint %}
-                        <div style="margin-bottom: 0.45rem;"><strong>Focus Hint:</strong> {{ page.frontmatter.focus_hint }}</div>
-                        {% endif %}
-                        {% if page.source_document %}
-                        <div><strong>Derived From:</strong> <a href="/wiki/{{ page.source_document.wiki_slug }}/" style="color: var(--link-color);">{{ page.source_document.title }}</a>{% if page.source_document.chunk_label %} ({{ page.source_document.chunk_label }}){% endif %}</div>
-                        {% endif %}
-                        <div style="margin-top: 0.45rem; font-size: 0.76rem; color: var(--text-muted);">
-                            Source Grounding: {% if page.is_grounded %}✅ Linked to verbatim RAGChunk{% else %}⚠️ Unlinked (use <em>Inspect Source Passage</em> below to verify){% endif %}
-                        </div>
-                    </div>
-                </details>
-                {% endif %}
-                {% if page.commit_sha %}
-                <span class="badge-tag">
-                    Commit: <a href="{% url 'wiki:history' rel_path %}?sha={{ page.commit_sha }}" class="badge-sha">{{ page.commit_sha }}</a>
-                </span>
-                {% endif %}
-                {% if page.last_modified %}
-                <span class="badge-tag">🕒 {{ page.last_modified }}</span>
-                {% endif %}
-            </div>
-
-            <!-- Header Action Buttons -->
-            <div class="page-actions" id="page-actions">
-                {% if page.is_reference %}
-                    {% if page.pdf_url %}
-                    <a href="{{ page.pdf_url }}" target="_blank" class="btn btn-secondary">
-                        <span>📄 View PDF</span>
-                    </a>
-                    {% elif page.pdf_missing and page.document_id %}
-                    <a href="/admin/background_resources/document/{{ page.document_id }}/change/" target="_blank" class="btn btn-secondary" title="Re-upload or restore the missing PDF file in Admin">
-                        <span>📥 Restore Missing PDF</span>
-                    </a>
-                    {% elif not page.is_full_document %}
-                    <a href="/admin/background_resources/document/add/" target="_blank" class="btn btn-secondary" title="Upload the PDF to convert this into a full library document">
-                        <span>📥 Upload PDF</span>
-                    </a>
-                    {% endif %}
-                {% endif %}
-                {% if page.concept_id %}
-                <button type="button" id="btn-elaborate-concept" class="btn btn-secondary" title="Enrich thin narrative and distinguish against neighbor concepts">
-                    <span>✨ Elaborate &amp; Distinguish</span>
-                </button>
-                {% endif %}
-                <button id="btn-toggle-edit" class="btn btn-primary">
-                    <span>✏️ Edit Page</span>
-                </button>
-                <a href="{% url 'wiki:history' rel_path %}" class="btn btn-secondary">
-                    <span>📜 Revision History</span>
-                </a>
-            </div>
-        </div>
-        <div id="elaborate-status-banner" style="display:none; margin-top: 0.65rem; font-size: 0.84rem; padding: 0.5rem 0.85rem; border-radius: 6px; background: rgba(20, 184, 166, 0.12); border: 1px solid rgba(20, 184, 166, 0.35); color: #99f6e4;"></div>
-
-        {% if page.clean_title and page.clean_title != page.title %}
-        <div style="font-size: 1.35rem; font-weight: 600; color: var(--text-primary); margin-top: 0.75rem;">
-            {{ page.clean_title }}
-        </div>
-        {% endif %}
-
-        {% if page.source_document and not page.is_reference %}
-        <!-- Compact Source Document Card for Level-1 Chunk Concepts (Title + Parent Link, no Author/PDF clutter) -->
-        <div class="source-doc-strip">
-            <div>
-                <span style="color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; margin-right: 0.4rem;">📄 Source Document:</span>
-                <a href="/wiki/{{ page.source_document.wiki_slug }}/" style="color: var(--link-color); font-weight: 600; text-decoration: none;">
-                    {{ page.source_document.title }}
-                </a>
-                {% if page.source_document.chunk_label %}
-                <span class="badge-tag" style="margin-left: 0.4rem;">{{ page.source_document.chunk_label }}</span>
-                {% endif %}
-            </div>
-            {% if not page.source_document.pdf_exists %}
-            <span style="font-size: 0.76rem; color: var(--text-muted);" title="The original PDF file for this document is not currently present in media storage">
-                (Library PDF missing on disk)
-            </span>
-            {% endif %}
-        </div>
-        {% endif %}
-
-        {% if page.is_reference %}
-        <!-- Literature Reference Details Card (Actual Document / Reference Pages Only) -->
-        <div style="background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1rem 1.25rem; margin-top: 1rem;">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap;">
-                <div>
-                    {% if page.authors %}
-                    <div style="color: var(--text-primary); font-size: 0.95rem; margin-bottom: 0.35rem;">
-                        <strong>Authors:</strong> {{ page.authors }}
-                    </div>
-                    {% endif %}
-                    <div style="display: flex; gap: 1.5rem; color: var(--text-secondary); font-size: 0.85rem; flex-wrap: wrap;">
-                        {% if page.year %}<span><strong>Year:</strong> {{ page.year }}</span>{% endif %}
-                        {% if page.doi %}<span><strong>DOI:</strong> <a href="https://doi.org/{{ page.doi }}" target="_blank" style="color: var(--accent-teal);">{{ page.doi }}</a></span>{% endif %}
-                        <span><strong>Status:</strong> {% if page.is_full_document %}Full PDF Available{% elif page.pdf_missing %}PDF File Missing from Storage{% else %}Known via Citations{% endif %}</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-        {% endif %}
-    </div>
-
     <!-- Read-Only View Container (Default) -->
     <div id="view-mode">
+        <!-- Wikipedia-Style Upper-Right Article Meta Infobox -->
+        <aside class="wiki-infobox" aria-label="Article metadata and actions">
+            <div class="wiki-infobox-actions" id="page-actions">
+                <button type="button" id="btn-toggle-edit" class="btn btn-primary">
+                    <span>✏️ Edit Page</span>
+                </button>
+                {% if page.concept_id %}
+                <button type="button" id="btn-question-clarify" class="btn btn-secondary" title="Ask a question or clarify how this concept relates to others">
+                    <span>💬 Question / Clarify</span>
+                </button>
+                {% endif %}
+            </div>
+
+            {% if page.concept_id %}
+            <div id="question-clarify-panel" class="question-clarify-panel">
+                <label for="question-clarify-input" style="font-size: 0.76rem; font-weight: 600; color: var(--text-primary); display: block;">
+                    Ask a question or request clarification:
+                </label>
+                <textarea id="question-clarify-input" class="question-clarify-textarea" rows="3">Clarify the core mechanism, practical scope, and how this differs from closely related concepts or could be misapplied.</textarea>
+                <div class="infobox-muted" style="margin-top: 0.25rem;">
+                    Submit the default prompt directly, or ask about a specific misunderstanding or distant concept (e.g. <code>[[other-concept]]</code>).
+                </div>
+                <div style="display: flex; gap: 0.4rem; margin-top: 0.45rem;">
+                    <button type="button" id="btn-submit-question" class="btn btn-primary" style="padding: 0.28rem 0.65rem; font-size: 0.76rem;">
+                        Submit
+                    </button>
+                    <button type="button" id="btn-cancel-question" class="btn btn-secondary" style="padding: 0.28rem 0.55rem; font-size: 0.76rem;">
+                        Cancel
+                    </button>
+                </div>
+            </div>
+            {% endif %}
+
+            <div id="elaborate-status-banner" style="display:none; margin-bottom: 0.6rem; font-size: 0.78rem; padding: 0.45rem 0.6rem; border-radius: 6px; background: rgba(20, 184, 166, 0.12); border: 1px solid rgba(20, 184, 166, 0.35); color: #99f6e4;"></div>
+
+            <div class="wiki-infobox-rows">
+                {% if page.frontmatter.domain %}
+                <div class="wiki-infobox-label">Domain</div>
+                <div class="wiki-infobox-val">
+                    <a href="{% url 'wiki:index' %}?q={{ page.frontmatter.domain|urlencode }}" class="infobox-link">{{ page.frontmatter.domain }}</a>
+                </div>
+                {% endif %}
+
+                {% if page.source_document and not page.is_reference %}
+                <div class="wiki-infobox-label">Source</div>
+                <div class="wiki-infobox-val">
+                    <a href="/wiki/{{ page.source_document.wiki_slug }}/" class="infobox-link">{{ page.source_document.title }}</a>{% if page.source_document.chunk_label %} <span class="infobox-muted">({{ page.source_document.chunk_label }})</span>{% endif %}{% if not page.source_document.pdf_exists %} <span class="infobox-muted" title="Original PDF file is not present in storage">(PDF missing)</span>{% endif %}
+                </div>
+                {% endif %}
+
+                {% if page.is_reference %}
+                    {% if page.authors %}
+                    <div class="wiki-infobox-label">Authors</div>
+                    <div class="wiki-infobox-val">{{ page.authors }}</div>
+                    {% endif %}
+                    {% if page.year %}
+                    <div class="wiki-infobox-label">Year</div>
+                    <div class="wiki-infobox-val">{{ page.year }}</div>
+                    {% endif %}
+                    {% if page.doi %}
+                    <div class="wiki-infobox-label">DOI</div>
+                    <div class="wiki-infobox-val">
+                        <a href="https://doi.org/{{ page.doi }}" target="_blank" class="infobox-link">{{ page.doi }}</a>
+                    </div>
+                    {% endif %}
+                    <div class="wiki-infobox-label">Source</div>
+                    <div class="wiki-infobox-val">
+                        {% if page.pdf_url %}
+                        <a href="{{ page.pdf_url }}" target="_blank" class="infobox-link">Open Library PDF</a>
+                        {% elif page.pdf_missing and page.document_id %}
+                        <span style="color: #fda4af;">PDF File Missing</span> &middot; <a href="/admin/background_resources/document/{{ page.document_id }}/change/" target="_blank" class="infobox-link">Restore</a>
+                        {% elif page.pdf_missing %}
+                        <span style="color: #fda4af;">PDF File Missing</span>
+                        {% else %}
+                        Cited Reference &middot; <a href="/admin/background_resources/document/add/" target="_blank" class="infobox-link">Upload PDF</a>
+                        {% endif %}
+                    </div>
+                {% endif %}
+
+                {% if page.frontmatter.focus_hint or page.source_document or 'needs_citation' in page.issue_flags %}
+                <div class="wiki-infobox-label">Scope</div>
+                <div class="wiki-infobox-val">
+                    <details class="infobox-disclosure">
+                        <summary>
+                            <span class="infobox-link">Origin &amp; Scope</span>{% if 'needs_citation' in page.issue_flags %} <span style="color: #fcd34d;">(needs citation)</span>{% endif %}
+                        </summary>
+                        <div class="infobox-disclosure-body">
+                            {% if page.frontmatter.focus_hint %}
+                            <div style="margin-bottom: 0.35rem;"><strong>Focus hint:</strong> {{ page.frontmatter.focus_hint }}</div>
+                            {% endif %}
+                            <div>
+                                Grounding: {% if page.is_grounded %}Linked passage{% else %}Unlinked{% endif %}
+                                {% if page.concept_id %}
+                                &middot; <a href="#" class="infobox-link js-inspect-source-link">Inspect passage</a>
+                                {% endif %}
+                            </div>
+                        </div>
+                    </details>
+                </div>
+                {% endif %}
+
+                <div class="wiki-infobox-label">Revision</div>
+                <div class="wiki-infobox-val">
+                    <a href="{% url 'wiki:history' rel_path %}{% if page.commit_sha %}?sha={{ page.commit_sha }}{% endif %}" class="infobox-link" style="{% if page.commit_sha %}font-family: monospace;{% endif %}">{% if page.commit_sha %}{{ page.commit_sha }}{% else %}History{% endif %}</a>{% if page.last_modified %} <span class="infobox-muted">&middot; {{ page.last_modified }}</span>{% endif %}
+                </div>
+            </div>
+        </aside>
+
         <div class="markdown-body">
             {% if rendered_body_html %}
                 {{ rendered_body_html }}
@@ -481,9 +475,7 @@
             <summary>
                 <span>🧭 Concept Position &amp; Scope{% if page.relational_statements %} ({{ page.relational_statements|length }}){% endif %}</span>
                 {% if page.concept_id %}
-                <button type="button" id="btn-inspect-source-passage" class="btn btn-secondary" style="padding: 0.25rem 0.65rem; font-size: 0.78rem;" onclick="event.stopPropagation();">
-                    <span>📖 Inspect Source Passage</span>
-                </button>
+                <a href="#" id="btn-inspect-source-passage" class="infobox-link" style="font-size: 0.82rem; font-weight: 500;" onclick="event.preventDefault(); event.stopPropagation();">Inspect Source Passage</a>
                 {% endif %}
             </summary>
             {% if page.relational_statements %}
@@ -505,7 +497,7 @@
             </ul>
             {% else %}
             <div style="margin-top: 0.7rem; font-size: 0.85rem; color: var(--text-muted);">
-                No explicit scope or neighbor boundary statements recorded yet. Click <strong>✨ Elaborate &amp; Distinguish</strong> above to evaluate against neighboring concepts, or <strong>📖 Inspect Source Passage</strong> to verify source grounding.
+                No explicit scope or neighbor boundary statements recorded yet. Click <strong>💬 Question / Clarify</strong> in the upper-right box to ask a question or clarify connections, or <strong>Inspect Source Passage</strong> to verify grounding.
             </div>
             {% endif %}
         </details>
@@ -539,35 +531,14 @@
         </div>
         {% endif %}
 
-        <!-- Unified Outgoing & Incoming Concept Connections Panel -->
+        <!-- Unified Incoming (Left) & Outgoing (Right) Concept Connections Panel -->
         {% if page.connections.outgoing or page.connections.incoming %}
         <div class="backlinks-section">
             <div class="backlinks-header">
                 <span>🔗 Concept Connections</span>
             </div>
             <div class="connections-columns">
-                <!-- Outgoing Column -->
-                <div>
-                    <div style="font-size: 0.84rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.65rem;">
-                        &rarr; Outgoing ({{ page.connections.outgoing|length }})
-                    </div>
-                    {% for conn in page.connections.outgoing %}
-                    <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
-                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
-                            <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
-                            <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
-                        </div>
-                        <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
-                        {% if conn.justification %}
-                        <div class="backlink-snippet">{{ conn.justification }}</div>
-                        {% endif %}
-                    </a>
-                    {% empty %}
-                    <div style="font-size: 0.83rem; color: var(--text-muted); font-style: italic;">No outgoing concept links recorded.</div>
-                    {% endfor %}
-                </div>
-
-                <!-- Incoming Column -->
+                <!-- Incoming Column (Left: leftward arrow) -->
                 <div>
                     <div style="font-size: 0.84rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.65rem;">
                         &larr; Incoming ({{ page.connections.incoming|length }})
@@ -585,6 +556,27 @@
                     </a>
                     {% empty %}
                     <div style="font-size: 0.83rem; color: var(--text-muted); font-style: italic;">No incoming concept links recorded.</div>
+                    {% endfor %}
+                </div>
+
+                <!-- Outgoing Column (Right: rightward arrow) -->
+                <div>
+                    <div style="font-size: 0.84rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.65rem;">
+                        &rarr; Outgoing ({{ page.connections.outgoing|length }})
+                    </div>
+                    {% for conn in page.connections.outgoing %}
+                    <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
+                            <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
+                            <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
+                        </div>
+                        <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
+                        {% if conn.justification %}
+                        <div class="backlink-snippet">{{ conn.justification }}</div>
+                        {% endif %}
+                    </a>
+                    {% empty %}
+                    <div style="font-size: 0.83rem; color: var(--text-muted); font-style: italic;">No outgoing concept links recorded.</div>
                     {% endfor %}
                 </div>
             </div>
@@ -854,31 +846,59 @@
 
     const pageSlug = "{{ slug|escapejs }}";
 
-    // On-demand Neighbor-Grounded Elaboration
-    const btnElaborate = document.getElementById('btn-elaborate-concept');
+    // Reader Question / Clarify Drawer & Submission
+    const btnQuestionClarify = document.getElementById('btn-question-clarify');
+    const questionPanel = document.getElementById('question-clarify-panel');
+    const questionInput = document.getElementById('question-clarify-input');
+    const btnSubmitQuestion = document.getElementById('btn-submit-question');
+    const btnCancelQuestion = document.getElementById('btn-cancel-question');
     const elaborateBanner = document.getElementById('elaborate-status-banner');
-    if (btnElaborate && pageSlug) {
-        btnElaborate.addEventListener('click', async () => {
-            btnElaborate.disabled = true;
+
+    if (btnQuestionClarify && questionPanel) {
+        btnQuestionClarify.addEventListener('click', () => {
+            questionPanel.classList.toggle('open');
+            if (questionPanel.classList.contains('open') && questionInput) {
+                questionInput.focus();
+                questionInput.select();
+            }
+        });
+    }
+    if (btnCancelQuestion && questionPanel) {
+        btnCancelQuestion.addEventListener('click', () => {
+            questionPanel.classList.remove('open');
+        });
+    }
+    if (btnSubmitQuestion && pageSlug) {
+        btnSubmitQuestion.addEventListener('click', async () => {
+            const questionText = questionInput ? questionInput.value.trim() : '';
+            btnSubmitQuestion.disabled = true;
             if (elaborateBanner) {
                 elaborateBanner.style.display = 'block';
-                elaborateBanner.textContent = '⏳ Queueing neighbor-grounded elaboration task...';
+                elaborateBanner.textContent = '⏳ Queueing clarification task...';
             }
             try {
                 const resp = await fetch(`/wiki/api/elaborate/${encodeURIComponent(pageSlug)}/`, {
                     method: 'POST',
-                    headers: { 'X-CSRFToken': getCsrfToken() },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': getCsrfToken(),
+                    },
                     credentials: 'same-origin',
+                    body: JSON.stringify({ question: questionText }),
                 });
                 const data = await resp.json();
                 if (elaborateBanner) {
                     elaborateBanner.textContent = data.success
                         ? `✅ ${data.message}`
-                        : `❌ ${data.error || 'Failed to queue elaboration.'}`;
+                        : `❌ ${data.error || 'Failed to queue clarification.'}`;
+                }
+                if (data.success && questionPanel) {
+                    questionPanel.classList.remove('open');
                 }
             } catch (err) {
-                if (elaborateBanner) elaborateBanner.textContent = '❌ Network error triggering elaboration.';
-                btnElaborate.disabled = false;
+                if (elaborateBanner) elaborateBanner.textContent = '❌ Network error submitting question.';
+            } finally {
+                btnSubmitQuestion.disabled = false;
             }
         });
     }
@@ -929,12 +949,16 @@
         }
     }
 
-    if (btnInspectSource && groundingModal && groundingBody && pageSlug) {
-        btnInspectSource.addEventListener('click', async () => {
-            groundingModal.classList.add('open');
-            groundingBody.innerHTML = 'Inspecting source grounding in PostgreSQL...';
-            try {
-                const resp = await fetch(`/wiki/api/source-passage/${encodeURIComponent(pageSlug)}/`);
+    async function openGroundingModal(ev) {
+        if (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+        }
+        if (!groundingModal || !groundingBody || !pageSlug) return;
+        groundingModal.classList.add('open');
+        groundingBody.innerHTML = 'Inspecting source grounding in PostgreSQL...';
+        try {
+            const resp = await fetch(`/wiki/api/source-passage/${encodeURIComponent(pageSlug)}/`);
                 const data = await resp.json();
                 if (!resp.ok) {
                     groundingBody.innerHTML = `<div style="color:#f87171;">${escapeHtml(data.status_message || 'Concept not found.')}</div>`;
@@ -1004,7 +1028,13 @@
             } catch (err) {
                 groundingBody.innerHTML = '<div style="color:#f87171;">Failed to inspect source grounding.</div>';
             }
-        });
     }
+
+    if (btnInspectSource) {
+        btnInspectSource.addEventListener('click', openGroundingModal);
+    }
+    document.querySelectorAll('.js-inspect-source-link').forEach((el) => {
+        el.addEventListener('click', openGroundingModal);
+    });
 </script>
 {% endblock %}

@@ -526,13 +526,20 @@ class ConceptElaborationDraft(BaseModel):
         return v
 
 
+DEFAULT_CONCEPT_CLARIFICATION_QUESTION = (
+    "Clarify the core mechanism, practical scope, and how this differs from closely related concepts or could be misapplied."
+)
+
+
 @task
-def task_elaborate_and_distinguish_concept(concept_id: int) -> str:
+def task_elaborate_and_distinguish_concept(concept_id: int, user_question: str = "") -> str:
     """
-    Enriches a thin ConceptNode narrative and records nuanced scope/boundary claims
-    and KnowledgeEdges against concrete PGVector-nearest neighbor ConceptNodes,
-    strictly preserving the 4 canonical KnowledgeEdge relationship types.
+    Enriches a ConceptNode narrative in response to a reader question or default
+    clarification prompt, recording nuanced scope/boundary claims and KnowledgeEdges
+    against both local and question-matched ConceptNodes (strictly preserving the
+    4 canonical KnowledgeEdge relationship types).
     """
+    from django.db.models import Q
     from pgvector.django import CosineDistance
 
     try:
@@ -540,16 +547,19 @@ def task_elaborate_and_distinguish_concept(concept_id: int) -> str:
     except ConceptNode.DoesNotExist:
         return f"ConceptNode {concept_id} not found."
 
+    effective_question = (user_question or "").strip() or DEFAULT_CONCEPT_CLARIFICATION_QUESTION
+    has_custom_question = bool((user_question or "").strip() and user_question.strip() != DEFAULT_CONCEPT_CLARIFICATION_QUESTION)
+
     ai_service = service_registry.ai_service
     rag_service = service_registry.rag_service
 
-    # 1. Gather grounded passage + supplemental RAG context
+    # 1. Gather grounded passage + supplemental RAG context (incorporating reader question)
     passage_blocks = []
     if node.source_chunk and node.source_chunk.text_content:
         passage_blocks.append(f"[Primary Grounded Passage ({node.source_chunk.chunk_id})]:\n{node.source_chunk.text_content}")
 
     if rag_service:
-        query_text = f"{node.title} {node.focus_hint or ''}".strip()
+        query_text = f"{node.title} {effective_question if has_custom_question else (node.focus_hint or '')}".strip()
         try:
             extra_chunks = rag_service.get_context(query_text, k=4)
             for ch in extra_chunks:
@@ -561,46 +571,93 @@ def task_elaborate_and_distinguish_concept(concept_id: int) -> str:
 
     context_text = "\n\n---\n\n".join(passage_blocks) if passage_blocks else "(No indexed source chunks available; rely strictly on existing concept definition and neighbor graph.)"
 
-    # 2. Retrieve concrete neighbor ConceptNodes via PGVector similarity (fallback to domain peers)
-    neighbor_qs = ConceptNode.objects.filter(domain=node.domain).exclude(id=node.id)
+    # 2. Retrieve candidate ConceptNodes: question-matched (cross-domain allowed for distant connections) + local PGVector neighbors
+    neighbors: list[ConceptNode] = []
+    seen_ids = {node.id}
+
+    def _add_candidate(cand: ConceptNode):
+        if cand.id not in seen_ids:
+            seen_ids.add(cand.id)
+            neighbors.append(cand)
+
+    if has_custom_question:
+        # 2a. Explicit [[wikilink]] or keyword title/slug matches across ALL domains for distant connections
+        explicit_slugs = re.findall(r"\[\[([^\]]+)\]\]", effective_question)
+        if explicit_slugs:
+            for m_node in ConceptNode.objects.filter(slug__in=explicit_slugs).exclude(id=node.id)[:4]:
+                _add_candidate(m_node)
+
+        stopwords = {
+            "what", "when", "where", "which", "this", "that", "these", "those", "with", "from",
+            "into", "about", "does", "would", "could", "should", "clarify", "explain", "between",
+            "relate", "related", "difference", "differ", "differs", "concept", "concepts", "how",
+        }
+        kw_tokens = [
+            tok.lower()
+            for tok in re.findall(r"[A-Za-z0-9_-]{4,}", effective_question)
+            if tok.lower() not in stopwords
+        ][:5]
+        if kw_tokens:
+            kw_q = Q()
+            for tok in kw_tokens:
+                kw_q |= Q(title__icontains=tok) | Q(slug__icontains=tok)
+            for m_node in ConceptNode.objects.filter(kw_q).exclude(id__in=seen_ids)[:4]:
+                _add_candidate(m_node)
+
+        # 2b. Semantic PGVector search on the question across all domains
+        if rag_service and getattr(rag_service, "embeddings", None) is not None:
+            try:
+                q_vec = rag_service.embeddings.embed_query(effective_question)
+                for m_node in (
+                    ConceptNode.objects.exclude(id__in=seen_ids)
+                    .exclude(embedding__isnull=True)
+                    .annotate(distance=CosineDistance("embedding", q_vec))
+                    .order_by("distance")[:4]
+                ):
+                    _add_candidate(m_node)
+            except Exception as exc:
+                logger.warning("Question embedding lookup skipped for %s: %s", node.slug, exc)
+
+    neighbor_qs = ConceptNode.objects.filter(domain=node.domain).exclude(id__in=seen_ids)
     if node.embedding is not None:
-        neighbors = list(
+        for local_nb in (
             neighbor_qs.exclude(embedding__isnull=True)
             .annotate(distance=CosineDistance('embedding', node.embedding))
-            .order_by('distance')[:6]
-        )
-    else:
-        neighbors = []
-    if len(neighbors) < 4:
-        existing_ids = {n.id for n in neighbors} | {node.id}
-        for peer in neighbor_qs.exclude(id__in=existing_ids)[: 6 - len(neighbors)]:
-            neighbors.append(peer)
+            .order_by('distance')[:5]
+        ):
+            _add_candidate(local_nb)
+    if len(neighbors) < 6:
+        for peer in ConceptNode.objects.filter(domain=node.domain).exclude(id__in=seen_ids)[: 6 - len(neighbors)]:
+            _add_candidate(peer)
 
     neighbor_lines = []
     valid_neighbor_map = {}
-    for nb in neighbors:
+    for nb in neighbors[:8]:
         valid_neighbor_map[nb.slug] = nb
         nb_summary = (nb.narrative_content or "").strip().replace("\n", " ")[:220]
         neighbor_lines.append(f"- [[{nb.slug}]] ({nb.title}): {nb_summary}")
     neighbors_block = "\n".join(neighbor_lines) if neighbor_lines else "(No neighbor concepts in domain yet.)"
 
-    prompt = f"""You are an authoritative domain ontologist enriching a concept entry in '{node.domain.name}'.
-Do NOT write conversational filler or generic textbook platitudes.
+    prompt = f"""You are an authoritative domain ontologist updating and clarifying a wiki concept entry in '{node.domain.name}'.
+Write encyclopedic wiki prose directly—do NOT include conversational preambles ("Sure", "To answer your question").
 
 **Target Concept:** {node.title} (slug: `{node.slug}`)
 **Current Summary:** {node.narrative_content or '(empty)'}
 **Extraction Scope / Focus Hint:** {node.focus_hint or 'None'}
 
+**Reader Question / Clarification Request (MUST be addressed clearly in the updated entry):**
+{effective_question}
+
 **Source Material:**
 {context_text}
 
-**Existing Neighbor Concepts in Graph (ONLY link or contrast against slugs from this list):**
+**Candidate Concepts in Knowledge Graph (ONLY link or contrast against slugs from this list):**
 {neighbors_block}
 
 INSTRUCTIONS:
-1. Expand `narrative` into a clear, informative Markdown entry (2-4 concise paragraphs or sections) that explains the mechanism/idea faithfully to the source material and includes a `## Scope & Boundaries` section only where concrete prerequisites, trade-offs, or misapplication risks exist.
-2. Populate `claims` using ONLY the 4 predicates (`DEPENDS_ON`, `INCLUDES`, `EXEMPLIFIES`, `RELATED_TO`). Put specific boundary or misapplication conditions in `object` with `predicate='RELATED_TO'`.
-3. Populate `neighbor_edges` ONLY for neighbor slugs listed above where a genuine dependency (`DEPENDS_ON`), part-whole (`INCLUDES`), instantiation (`EXEMPLIFIES`), or corrective contrast/incompatibility/scope boundary (`RELATED_TO` with a specific `justification`) exists. Omit unrelated neighbors.
+1. Update `narrative` into a clear, informative Markdown entry (2-4 concise paragraphs or sections) that preserves faithful core content from the source material while directly resolving the **Reader Question / Clarification Request** above (including a `## Scope & Clarifications` section where helpful for distinctions, edge cases, or misapplication boundaries).
+2. Populate `claims` using ONLY the 4 predicates (`DEPENDS_ON`, `INCLUDES`, `EXEMPLIFIES`, `RELATED_TO`). Put specific boundary, contrast, or misapplication conditions in `object` with `predicate='RELATED_TO'`.
+3. Populate `neighbor_edges` ONLY for candidate slugs listed above where a genuine dependency (`DEPENDS_ON`), part-whole (`INCLUDES`), instantiation (`EXEMPLIFIES`), or corrective contrast/distant connection/scope boundary (`RELATED_TO` with a specific `justification`) exists. Omit unrelated concepts.
 """
 
     try:

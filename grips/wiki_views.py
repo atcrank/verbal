@@ -363,18 +363,32 @@ def wiki_grounding_action(request, slug: str):
 
 @require_http_methods(["POST"])
 def wiki_elaborate_concept(request, slug: str):
-    """Queues task_elaborate_and_distinguish_concept to enrich a ConceptNode against its neighbors."""
+    """Queues task_elaborate_and_distinguish_concept with an optional reader question."""
     from grips.models import ConceptNode
 
     node = ConceptNode.objects.filter(slug__iexact=slug).first()
     if node is None:
         return JsonResponse({'success': False, 'error': f"Concept '{slug}' not found in database."}, status=404)
 
-    task_elaborate_and_distinguish_concept.enqueue(node.id)
+    question = ""
+    if request.body:
+        try:
+            payload = json.loads(request.body.decode('utf-8'))
+            if isinstance(payload, dict):
+                question = str(payload.get('question') or '').strip()
+        except Exception:
+            question = ""
+
+    if question:
+        task_elaborate_and_distinguish_concept.enqueue(node.id, user_question=question)
+    else:
+        task_elaborate_and_distinguish_concept.enqueue(node.id)
+
     return JsonResponse({
         'success': True,
         'concept_id': node.id,
-        'message': f"Queued neighbor-grounded elaboration for '{node.title}'. Refresh shortly to view enriched scope & connections.",
+        'question': question,
+        'message': f"Queued clarification for '{node.title}'. Refresh shortly to view the updated entry & connections.",
     })
 
 

@@ -46,3 +46,17 @@ Inspection of `/wiki/doc-14-c9-subclassification-and-randomized-block-experiment
    - Add sidebar context to all HTML wiki views (`wiki_index`, `wiki_page`, `wiki_history`, `wiki_activity`, `wiki_graph`, `wiki_reading_list`, `wiki_synthesis_matrix`).
    - Add endpoints: `wiki_tree_children`, `wiki_source_passage`, `wiki_grounding_action`, `wiki_elaborate_concept`.
    - Update `base_wiki.html` (collapsible left Domain/Concept Explorer sidebar) and `page.html` (compact Level-1 source card, `ℹ️ Origin & Scope` popover, `<details>` relational statements + `📖 Inspect Source Passage` modal with 3 epistemic actions, `✨ Elaborate & Distinguish` button, and unified 2-column `🔗 Concept Connections` panel).
+
+
+## 3. Post-Review UX & Workflow Refinements
+
+1. **User-Driven `💬 Question / Clarify` Input (Replacing Blind One-Click Elaboration)**:
+   - Replace the fire-and-forget `Elaborate & Distinguish` trigger with a `💬 Question / Clarify` button that opens an input box pre-filled with a sensible default question (allowing immediate click-through) while letting readers ask specific questions about potential misunderstandings or distant concept connections.
+   - Extend `POST /wiki/api/elaborate/<slug>/` (`{"question": "..."}`) and `task_elaborate_and_distinguish_concept(concept_id, user_question="")` to retrieve both local neighbors and cross-domain/keyword/PGVector matches for the reader's question so distant connections can be resolved and linked.
+2. **Spatial Column Ordering in `🔗 Concept Connections`**:
+   - Place `&larr; Incoming` in the **left** column and `&rarr; Outgoing` in the **right** column to match the directional arrow semantics.
+3. **Wikipedia-Style Upper-Right Article Meta Infobox**:
+   - Remove the raw `.md` file path breadcrumb (`Wiki / concepts/.../*.md`) and the redundant generic `Concept` badge.
+   - Consolidate article metadata and controls into a compact upper-right floated `.wiki-infobox`:
+     - Only genuine actions (`✏️ Edit Page`, `💬 Question / Clarify`) render as buttons.
+     - Metadata items (`Domain`, `Source` + chunk label, `Origin & Scope` disclosure, Literature Reference fields/PDF links, and a unified `Revision` link combining commit SHA, timestamp, and revision history) render as compact text with hyperlinks.
