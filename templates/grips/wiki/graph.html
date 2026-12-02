@@ -172,7 +172,7 @@
 {% block content %}
 <div style="margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: flex-end;">
     <div>
-        <h1 style="font-size: 1.75rem; font-weight: 700;">🕸️ Graph Representation of Problem Solving</h1>
+        <h1 style="font-size: 1.75rem; font-weight: 700;">Graph Representation of Problem Solving</h1>
         <p style="color: var(--text-secondary); font-size: 0.95rem; margin-top: 0.2rem;">
             Explore interactive conceptual hierarchies, domain taxonomies, and academic citation lineages.
         </p>
@@ -188,26 +188,26 @@
     <div class="graph-toolbar">
         <div class="graph-modes">
             <a href="?mode=knowledge" class="mode-btn {% if mode == 'knowledge' %}active{% endif %}" id="btn-mode-knowledge">
-                💡 Knowledge Concepts
+                Knowledge Concepts
             </a>
             <a href="?mode=citation" class="mode-btn {% if mode == 'citation' %}active{% endif %}" id="btn-mode-citation">
-                📄 Citation Network
+                Citation Network
             </a>
             <a href="?mode=hybrid" class="mode-btn {% if mode == 'hybrid' %}active{% endif %}" id="btn-mode-hybrid">
-                🔗 Document-Concept Hybrid
+                Document-Concept Hybrid
             </a>
         </div>
 
         <div class="graph-controls">
             <input type="text" id="graph-filter-input" placeholder="Filter nodes..." class="search-input" style="width: 180px; padding: 0.35rem 0.75rem; font-size: 0.85rem;">
             <button id="btn-fit-screen" class="btn btn-secondary" title="Fit to Screen" style="padding: 0.35rem 0.65rem;">
-                🎯 Fit
+                Fit
             </button>
             <button id="btn-toggle-physics" class="btn btn-secondary" title="Pause / Resume Physics" style="padding: 0.35rem 0.65rem;">
-                ⏸️ Pause
+                Pause
             </button>
             <button id="btn-show-mermaid" class="btn btn-secondary" style="padding: 0.35rem 0.65rem;">
-                📊 Mermaid
+                Mermaid
             </button>
         </div>
     </div>
@@ -227,10 +227,10 @@
             
             <div style="display: flex; flex-direction: column; gap: 0.5rem;">
                 <a id="insp-wiki-link" href="#" class="btn btn-primary" style="justify-content: center;">
-                    📖 Open Wiki Entry
+                    Open Wiki Entry
                 </a>
                 <a id="insp-pdf-link" href="#" target="_blank" class="btn btn-secondary" style="justify-content: center; display: none;">
-                    📄 Read Original PDF
+                    Read Original PDF
                 </a>
             </div>
 
@@ -248,8 +248,8 @@
         <div class="mermaid-header">
             <h3 style="font-size: 1.1rem; font-weight: 600;">Mermaid Graph Definition</h3>
             <div style="display: flex; gap: 0.5rem;">
-                <button id="btn-copy-mermaid" class="btn btn-primary" style="padding: 0.3rem 0.75rem; font-size: 0.8rem;">📋 Copy</button>
-                <button id="btn-close-mermaid" class="btn btn-secondary" style="padding: 0.3rem 0.75rem; font-size: 0.8rem;">✕ Close</button>
+                <button id="btn-copy-mermaid" class="btn btn-primary" style="padding: 0.3rem 0.75rem; font-size: 0.8rem;">Copy</button>
+                <button id="btn-close-mermaid" class="btn btn-secondary" style="padding: 0.3rem 0.75rem; font-size: 0.8rem;">&times; Close</button>
             </div>
         </div>
         <pre id="mermaid-code-box" class="mermaid-code-box">{{ graph_data.mermaid_code }}</pre>
@@ -377,7 +377,7 @@
         togglePhysicsBtn.addEventListener('click', () => {
             physicsEnabled = !physicsEnabled;
             network.setOptions({ physics: { enabled: physicsEnabled } });
-            togglePhysicsBtn.textContent = physicsEnabled ? '⏸️ Pause' : '▶️ Resume';
+            togglePhysicsBtn.textContent = physicsEnabled ? 'Pause' : 'Resume';
         });
 
         // Filter search input
@@ -406,8 +406,8 @@
         copyMermaidBtn.addEventListener('click', () => {
             const code = document.getElementById('mermaid-code-box').innerText;
             navigator.clipboard.writeText(code).then(() => {
-                copyMermaidBtn.textContent = '✓ Copied!';
-                setTimeout(() => { copyMermaidBtn.textContent = '📋 Copy'; }, 2000);
+                copyMermaidBtn.textContent = 'Copied';
+                setTimeout(() => { copyMermaidBtn.textContent = 'Copy'; }, 2000);
             });
         });
     });

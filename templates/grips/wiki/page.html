@@ -354,11 +354,11 @@
         <aside class="wiki-infobox" aria-label="Article metadata and actions">
             <div class="wiki-infobox-actions" id="page-actions">
                 <button type="button" id="btn-toggle-edit" class="btn btn-primary">
-                    <span>✏️ Edit Page</span>
+                    <span>Edit Page</span>
                 </button>
                 {% if page.concept_id %}
                 <button type="button" id="btn-question-clarify" class="btn btn-secondary" title="Ask a question or clarify how this concept relates to others">
-                    <span>💬 Question / Clarify</span>
+                    <span>Question / Clarify</span>
                 </button>
                 {% endif %}
             </div>
@@ -464,7 +464,7 @@
             {% else %}
                 <h1>{{ page.clean_title|default:page.title }}</h1>
                 <p style="color: var(--text-muted); font-style: italic;">
-                    No narrative content recorded for this page yet. Click <strong>✏️ Edit Page</strong> to author content.
+                    No narrative content recorded for this page yet. Click <strong>Edit Page</strong> to author content.
                 </p>
             {% endif %}
         </div>
@@ -473,7 +473,7 @@
         <!-- Collapsible Relational Scope Statements + Source Passage Popup Trigger -->
         <details class="scope-details" {% if page.relational_statements %}open{% endif %}>
             <summary>
-                <span>🧭 Concept Position &amp; Scope{% if page.relational_statements %} ({{ page.relational_statements|length }}){% endif %}</span>
+                <span>Concept Position &amp; Scope{% if page.relational_statements %} ({{ page.relational_statements|length }}){% endif %}</span>
                 {% if page.concept_id %}
                 <a href="#" id="btn-inspect-source-passage" class="infobox-link" style="font-size: 0.82rem; font-weight: 500;" onclick="event.preventDefault(); event.stopPropagation();">Inspect Source Passage</a>
                 {% endif %}
@@ -497,7 +497,7 @@
             </ul>
             {% else %}
             <div style="margin-top: 0.7rem; font-size: 0.85rem; color: var(--text-muted);">
-                No explicit scope or neighbor boundary statements recorded yet. Click <strong>💬 Question / Clarify</strong> in the upper-right box to ask a question or clarify connections, or <strong>Inspect Source Passage</strong> to verify grounding.
+                No explicit scope or neighbor boundary statements recorded yet. Click <strong>Question / Clarify</strong> in the upper-right box to ask a question or clarify connections, or <strong>Inspect Source Passage</strong> to verify grounding.
             </div>
             {% endif %}
         </details>
@@ -507,14 +507,14 @@
         {% if page.incoming_citations %}
         <div class="backlinks-section" style="margin-top: 2.5rem;">
             <div class="backlinks-header" style="color: #fbbf24;">
-                <span>📚 Cited By In Library Literature ({{ page.incoming_citations|length }})</span>
+                <span>Cited By In Library Literature ({{ page.incoming_citations|length }})</span>
             </div>
             <div style="display: flex; flex-direction: column; gap: 0.75rem;">
                 {% for cit in page.incoming_citations %}
                 <div style="background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1rem;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
                         <a href="/wiki/{{ cit.source_slug }}/" style="font-weight: 600; color: var(--link-color); text-decoration: none;">
-                            📖 {{ cit.source_title }}
+                            {{ cit.source_title }}
                         </a>
                         {% if cit.is_full_document %}
                         <span class="badge-tag" style="background: rgba(16, 185, 129, 0.15); color: #34d399; font-size: 0.7rem;">In Library</span>
@@ -535,7 +535,7 @@
         {% if page.connections.outgoing or page.connections.incoming %}
         <div class="backlinks-section">
             <div class="backlinks-header">
-                <span>🔗 Concept Connections</span>
+                <span>Concept Connections</span>
             </div>
             <div class="connections-columns">
                 <!-- Incoming Column (Left: leftward arrow) -->
@@ -547,7 +547,9 @@
                     <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
                         <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
                             <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
+                            {% if conn.short_badge %}
                             <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
+                            {% endif %}
                         </div>
                         <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
                         {% if conn.justification %}
@@ -568,7 +570,9 @@
                     <a href="/wiki/{{ conn.slug }}/" class="connection-card {% if conn.is_caution %}caution{% endif %}">
                         <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; flex-wrap: wrap;">
                             <span class="rel-pill {% if conn.is_caution %}caution{% endif %}">{{ conn.rel_label }}</span>
+                            {% if conn.short_badge %}
                             <span class="badge-tag" style="font-size: 0.7rem; padding: 1px 6px;">{{ conn.short_badge }}</span>
+                            {% endif %}
                         </div>
                         <div class="backlink-title" style="margin-bottom: 0.25rem;">{{ conn.title }}</div>
                         {% if conn.justification %}
@@ -588,8 +592,8 @@
     <div id="source-grounding-modal" class="grounding-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="grounding-modal-title">
         <div class="grounding-modal">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                <h3 id="grounding-modal-title" style="font-size: 1.15rem; font-weight: 700; margin: 0;">📖 Source Passage &amp; Grounding</h3>
-                <button type="button" id="btn-close-grounding-modal" class="btn btn-secondary" style="padding: 0.25rem 0.6rem;">✕</button>
+                <h3 id="grounding-modal-title" style="font-size: 1.15rem; font-weight: 700; margin: 0;">Source Passage &amp; Grounding</h3>
+                <button type="button" id="btn-close-grounding-modal" class="btn btn-secondary" style="padding: 0.25rem 0.6rem;">&times;</button>
             </div>
             <div id="grounding-modal-body" style="font-size: 0.9rem; color: var(--text-secondary);">
                 Loading source grounding status...
@@ -601,7 +605,7 @@
     <div id="edit-mode" style="display: none;">
         <!-- Conflict Alert Banner -->
         <div id="conflict-alert" class="conflict-banner">
-            ⚠️ <strong>Concurrent edit detected:</strong> A 3-way merge was performed against the latest commit. Please review any conflict markers before saving.
+            <strong>Concurrent edit detected:</strong> A 3-way merge was performed against the latest commit. Please review any conflict markers before saving.
         </div>
 
         <!-- Editor Toolbar / Action Bar -->
@@ -609,7 +613,7 @@
             <div style="display: flex; gap: 0.75rem; align-items: center; flex: 1;">
                 <input type="text" id="commit-message" class="commit-message-input" placeholder="Commit message (e.g., Update causal claims and references)">
                 <button id="btn-save-wiki" class="btn btn-primary">
-                    <span>💾 Save Changes</span>
+                    <span>Save Changes</span>
                 </button>
                 <button id="btn-cancel-edit" class="btn btn-secondary">
                     <span>Cancel</span>
@@ -737,7 +741,7 @@
                         errMsg = "Forbidden (CSRF token missing or expired). Please refresh the page.";
                     }
                 }
-                saveStatus.textContent = `❌ Save failed: ${errMsg}`;
+                saveStatus.textContent = `Save failed: ${errMsg}`;
                 btnSaveWiki.disabled = false;
                 return;
             }
@@ -745,7 +749,7 @@
             const data = await response.json();
 
             if (data.success) {
-                saveStatus.textContent = '✅ Saved successfully! Reloading...';
+                saveStatus.textContent = 'Saved successfully. Reloading...';
                 if (data.conflict) {
                     conflictAlert.style.display = 'block';
                 }
@@ -753,12 +757,12 @@
                     window.location.reload();
                 }, 700);
             } else {
-                saveStatus.textContent = `❌ Save failed: ${data.error || 'Unknown error'}`;
+                saveStatus.textContent = `Save failed: ${data.error || 'Unknown error'}`;
                 btnSaveWiki.disabled = false;
             }
         } catch (err) {
             console.error("Save error:", err);
-            saveStatus.textContent = '❌ Network error during save.';
+            saveStatus.textContent = 'Network error during save.';
             btnSaveWiki.disabled = false;
         }
     });
@@ -874,7 +878,7 @@
             btnSubmitQuestion.disabled = true;
             if (elaborateBanner) {
                 elaborateBanner.style.display = 'block';
-                elaborateBanner.textContent = '⏳ Queueing clarification task...';
+                elaborateBanner.textContent = 'Queueing clarification task...';
             }
             try {
                 const resp = await fetch(`/wiki/api/elaborate/${encodeURIComponent(pageSlug)}/`, {
@@ -889,14 +893,14 @@
                 const data = await resp.json();
                 if (elaborateBanner) {
                     elaborateBanner.textContent = data.success
-                        ? `✅ ${data.message}`
-                        : `❌ ${data.error || 'Failed to queue clarification.'}`;
+                        ? data.message
+                        : `Error: ${data.error || 'Failed to queue clarification.'}`;
                 }
                 if (data.success && questionPanel) {
                     questionPanel.classList.remove('open');
                 }
             } catch (err) {
-                if (elaborateBanner) elaborateBanner.textContent = '❌ Network error submitting question.';
+                if (elaborateBanner) elaborateBanner.textContent = 'Network error submitting question.';
             } finally {
                 btnSubmitQuestion.disabled = false;
             }
@@ -968,7 +972,7 @@
                     const ch = data.grounded_chunk;
                     groundingBody.innerHTML = `
                         <div style="padding:0.65rem 0.9rem; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.35); border-radius:6px; color:#6ee7b7; margin-bottom:1rem;">
-                            ✅ ${escapeHtml(data.status_message)}
+                            ${escapeHtml(data.status_message)}
                         </div>
                         <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.4rem;">
                             <strong>Citation:</strong> ${escapeHtml(ch.citation)} ${ch.section ? '&bull; ' + escapeHtml(ch.section) : ''}
@@ -994,7 +998,7 @@
                     }
                     groundingBody.innerHTML = `
                         <div style="padding:0.75rem 1rem; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.4); border-radius:6px; color:#fde68a;">
-                            ⚠️ <strong>Source Passage Link Missing:</strong> ${escapeHtml(data.status_message)}
+                            <strong>Source Passage Link Missing:</strong> ${escapeHtml(data.status_message)}
                         </div>
                         ${candHtml}
                         <div style="margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--border-color);">
@@ -1002,12 +1006,12 @@
                                 Choose Epistemic Disposition:
                             </div>
                             <div style="display:flex; flex-wrap:wrap; gap:0.65rem;">
-                                ${cand ? `<button type="button" id="btn-ground-accept" class="btn btn-primary">✅ Re-ground on this Passage</button>` : ''}
+                                ${cand ? `<button type="button" id="btn-ground-accept" class="btn btn-primary">Re-ground on this Passage</button>` : ''}
                                 <button type="button" id="btn-ground-suspend" class="btn btn-secondary" title="Flag as Needs Citation and open Document Library (${escapeHtml(restoreUrl)})">
-                                    ⏸️ Suspend &amp; Restore Source Document
+                                    Suspend &amp; Restore Source Document
                                 </button>
                                 <button type="button" id="btn-ground-delete" class="btn btn-secondary" style="border-color:rgba(244,63,94,0.5); color:#fda4af;">
-                                    🗑️ Delete Unverified Entry
+                                    Delete Unverified Entry
                                 </button>
                             </div>
                         </div>

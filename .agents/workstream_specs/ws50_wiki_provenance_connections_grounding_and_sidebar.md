@@ -60,3 +60,11 @@ Inspection of `/wiki/doc-14-c9-subclassification-and-randomized-block-experiment
    - Consolidate article metadata and controls into a compact upper-right floated `.wiki-infobox`:
      - Only genuine actions (`✏️ Edit Page`, `💬 Question / Clarify`) render as buttons.
      - Metadata items (`Domain`, `Source` + chunk label, `Origin & Scope` disclosure, Literature Reference fields/PDF links, and a unified `Revision` link combining commit SHA, timestamp, and revision history) render as compact text with hyperlinks.
+4. **Non-Default Connection Provenance Badges & Emoji-Free `/wiki/` Typography**:
+   - Remove noisy `💡 Concept` and pseudo-academic `§ c16` badges on Incoming/Outgoing connection cards and sidebar nodes.
+   - Display a secondary badge on connection cards **only when non-default**:
+     - Blank (`""`) for concepts in the same domain.
+     - Cross-domain name when a linked concept belongs to a different domain.
+     - Short source document citation/title (`Author (Year)` or concise document title, plus real Grobid section heading if present, appending `(chunk N)` only to disambiguate multiple readings from the same document in the same list).
+     - Plain `Document` or `Reference` for whole-document roots and bibliography records.
+   - Strip decorative pictographic emojis across `/wiki/` templates (`base_wiki.html`, `page.html`, `index.html`, `graph.html`, `activity.html`, `history.html`, `research_reading.html`, `synthesis_matrix.html`) in favor of clean typography.

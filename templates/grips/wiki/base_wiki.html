@@ -446,13 +446,15 @@
                 <span>☰</span>
             </button>
             <a href="{% url 'wiki:index' %}" class="header-brand">
-                <span>📚 Grips OKF Wiki</span>
+                <span>Grips OKF Wiki</span>
             </a>
         </div>
 
         <!-- Global Header Autocomplete Search -->
         <div class="search-container">
-            <span class="search-icon">🔍</span>
+            <span class="search-icon" aria-hidden="true" style="display: inline-flex; align-items: center;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            </span>
             <input type="text"
                    id="global-wiki-search"
                    class="search-input"
@@ -465,19 +467,19 @@
 
         <div class="header-actions">
             <a href="{% url 'wiki:graph' %}" class="btn btn-secondary">
-                <span>🕸️ Graph Explorer</span>
+                <span>Graph Explorer</span>
             </a>
             <a href="{% url 'wiki:reading_list' %}" class="btn btn-secondary">
-                <span>📚 Reading List</span>
+                <span>Reading List</span>
             </a>
             <a href="{% url 'wiki:synthesis_matrix' %}" class="btn btn-secondary">
-                <span>📊 Matrix</span>
+                <span>Matrix</span>
             </a>
             <a href="{% url 'wiki:activity' %}" class="btn btn-secondary">
-                <span>⏱️ Reflog</span>
+                <span>Reflog</span>
             </a>
             <a href="/admin/grips/conceptnode/" class="btn btn-secondary">
-                <span>⚙️ Admin</span>
+                <span>Admin</span>
             </a>
         </div>
     </header>
@@ -486,7 +488,7 @@
     <div class="wiki-shell">
         <aside id="wiki-explorer-sidebar" class="wiki-sidebar" aria-label="Knowledge Domain Explorer">
             <div class="sidebar-header-row">
-                <span class="sidebar-heading">📂 Domain Explorer</span>
+                <span class="sidebar-heading">Domain Explorer</span>
                 <a href="{% url 'wiki:index' %}" style="font-size: 0.74rem; color: var(--link-color); text-decoration: none;">Index</a>
             </div>
 

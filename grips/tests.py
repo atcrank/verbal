@@ -1009,7 +1009,9 @@ class WS50WikiProvenanceGroundingAndSidebarTests(TestCase):
                 self.assertIn("Question / Clarify", html)
                 self.assertIn('id="question-clarify-input"', html)
                 self.assertIn("Teaching Statistical Inference for Causal Experiments", html)
-                self.assertIn("c9", html)
+                self.assertIn("chunk 9", html)
+                self.assertNotIn("§", html)
+                self.assertNotIn("💡", html)
                 self.assertIn("Origin &amp; Scope", html)
                 self.assertIn("Methods for structuring observational data", html)
                 self.assertIn("Revision</div>", html)
@@ -1055,6 +1057,54 @@ class WS50WikiProvenanceGroundingAndSidebarTests(TestCase):
                 # Collapsible <details> block for Concept Position & Scope Statements + Source Passage trigger
                 self.assertIn("Concept Position &amp; Scope", html)
                 self.assertIn("Inspect Source Passage", html)
+                # Same-domain concept connection ('propensity-score-matching') renders NO 'Concept' badge or § symbol
+                self.assertNotIn("💡", html)
+                self.assertNotIn(">Concept<", html)
+                self.assertNotIn("§", html)
+                self.assertIn(">Document<", html)
+
+                # Verify provenance badges on a synthesized concept receiving multiple chunk readings + cross-domain link
+                from grips.models import ConceptNode, Domain, KnowledgeEdge
+                other_dom = Domain.objects.create(name="Econometrics", description="Panel & IV methods")
+                cross_node = ConceptNode.objects.create(
+                    domain=other_dom,
+                    slug="panel-fixed-effects",
+                    title="Panel Fixed Effects",
+                    narrative_content="Within-unit demeaning eliminates time-invariant confounding.",
+                )
+                second_chunk_node = ConceptNode.objects.create(
+                    domain=self.domain,
+                    slug=f"doc-{self.doc.id}-c12-covariate-balance-diagnostics",
+                    title="Covariate Balance Diagnostics",
+                    narrative_content="Check standardized mean differences within propensity subclasses.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=self.chunk_node,
+                    target=self.neighbor_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.INCLUDES,
+                    justification="Uses propensity score balance checks.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=second_chunk_node,
+                    target=self.neighbor_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+                    justification="Assesses post-matching balance.",
+                )
+                KnowledgeEdge.objects.create(
+                    source=self.neighbor_node,
+                    target=cross_node,
+                    relationship_type=KnowledgeEdge.RelationshipTypes.RELATED_TO,
+                    justification="Alternative longitudinal strategy under time-invariant unobservables.",
+                )
+
+                synth_res = self.client.get(f"/wiki/{self.neighbor_node.slug}/")
+                self.assertEqual(synth_res.status_code, 200)
+                synth_html = synth_res.content.decode("utf-8")
+                # Cross-domain outgoing link shows domain name; same-doc incoming chunks show short handle + chunk disambiguation
+                self.assertIn("Econometrics", synth_html)
+                self.assertIn("Rubin (chunk 9)", synth_html)
+                self.assertIn("Rubin (chunk 12)", synth_html)
+                self.assertNotIn("§", synth_html)
 
     def test_source_grounding_inspector_admits_missing_chunk_and_supports_all_three_decisions(self):
         import json

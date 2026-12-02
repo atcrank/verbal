@@ -230,6 +230,37 @@ def _document_pdf_status(doc) -> tuple[str | None, bool]:
         return None, False
 
 
+def _short_document_handle(doc) -> str:
+    """Builds a concise, emoji-free provenance label ('Author (Year)' or short title) for a Document."""
+    if doc is None:
+        return "Source reading"
+
+    ref = getattr(doc, 'grobid_metadata', None)
+    raw_author = (ref.authors if (ref and getattr(ref, 'authors', None)) else None) or getattr(doc, 'author', None) or getattr(doc, 'organization', None)
+    raw_year = (ref.year if (ref and getattr(ref, 'year', None)) else None) or getattr(doc, 'publication_year', None)
+    if not raw_year and getattr(doc, 'publication_date', None):
+        raw_year = str(doc.publication_date.year)
+
+    if raw_author:
+        auth_str = str(raw_author).strip()
+        parts = [p.strip() for p in re.split(r';|\band\b|&', auth_str) if p.strip()]
+        first_author = parts[0] if parts else auth_str
+        if ',' in first_author:
+            surname = first_author.split(',', 1)[0].strip()
+        else:
+            tokens = first_author.split()
+            surname = tokens[-1] if tokens else first_author
+        if len(parts) > 1:
+            surname = f"{surname} et al."
+        return f"{surname} ({raw_year})" if raw_year else surname
+
+    clean_t = clean_human_title(getattr(doc, 'title', '') or '', '')
+    if len(clean_t) > 32:
+        clipped = clean_t[:30].rsplit(' ', 1)[0] or clean_t[:30]
+        clean_t = f"{clipped}…"
+    return f"{clean_t} ({raw_year})" if raw_year else clean_t
+
+
 def _parse_slug_role(slug: str) -> dict[str, Any]:
     """Classifies a wiki slug as a chunk concept, document TOC root, reference, or domain concept."""
     s = (slug or '').strip()
@@ -239,16 +270,18 @@ def _parse_slug_role(slug: str) -> dict[str, Any]:
         return {
             'role': 'chunk_concept',
             'doc_id': int(chunk_m.group('doc_id')),
-            'chunk_label': f"Section / Chunk c{c_idx}",
-            'short_badge': f"§ c{c_idx}",
+            'chunk_idx': int(c_idx),
+            'chunk_label': f"chunk {c_idx}",
+            'short_badge': '',
         }
     doc_m = re.match(r'^doc-(?P<doc_id>\d+)(?:-|$)', s, re.IGNORECASE)
     if doc_m:
         return {
             'role': 'document_root',
             'doc_id': int(doc_m.group('doc_id')),
+            'chunk_idx': None,
             'chunk_label': None,
-            'short_badge': '📄 Doc Root',
+            'short_badge': 'Document',
         }
     ref_m = re.match(r'^ref-(?P<ref_id>\d+)(?:-|$)', s, re.IGNORECASE)
     if ref_m:
@@ -256,14 +289,16 @@ def _parse_slug_role(slug: str) -> dict[str, Any]:
             'role': 'reference',
             'doc_id': None,
             'ref_id': int(ref_m.group('ref_id')),
+            'chunk_idx': None,
             'chunk_label': None,
-            'short_badge': '📚 Reference',
+            'short_badge': 'Reference',
         }
     return {
         'role': 'domain_concept',
         'doc_id': None,
+        'chunk_idx': None,
         'chunk_label': None,
-        'short_badge': '💡 Concept',
+        'short_badge': '',
     }
 
 
@@ -282,48 +317,98 @@ def build_concept_connections(
 ) -> dict[str, list[dict[str, Any]]]:
     """
     Builds deduplicated Outgoing and Incoming connection lists combining PostgreSQL
-    KnowledgeEdges, Markdown Graph Links, and free-text [[wikilinks]], annotated
-    with chunk/role badges.
+    KnowledgeEdges, Markdown Graph Links, and free-text [[wikilinks]], showing
+    secondary provenance badges ONLY when non-default (cross-domain name, short
+    source document citation/title for chunk readings, or 'Document'/'Reference').
     """
     outgoing: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
     seen_out: set[tuple[str, str]] = set()
     seen_in: set[str] = set()
+    current_domain = (db_node.domain.name if (db_node and getattr(db_node, 'domain', None)) else '').strip()
+
+    doc_cache: dict[int, Any] = {}
+
+    def _get_doc(doc_id: int | None):
+        if not doc_id:
+            return None
+        if doc_id not in doc_cache:
+            try:
+                from background_resources.models import Document
+                doc_cache[doc_id] = Document.objects.select_related('grobid_metadata').filter(id=doc_id).first()
+            except Exception:
+                doc_cache[doc_id] = None
+        return doc_cache[doc_id]
+
+    def _compute_badge(peer_slug: str, peer_node=None, peer_domain: str = "") -> tuple[str, int | None, int | None]:
+        role_info = _parse_slug_role(peer_slug)
+        role = role_info['role']
+        if role in ('document_root', 'reference'):
+            return role_info['short_badge'], role_info.get('doc_id'), None
+
+        sc = getattr(peer_node, 'source_chunk', None) if peer_node is not None else None
+        doc_id = role_info.get('doc_id')
+        doc_obj = _get_doc(doc_id) if doc_id else (sc.document if sc is not None else None)
+        if doc_obj is not None and doc_id is None:
+            doc_id = doc_obj.id
+
+        if role == 'chunk_concept' or doc_obj is not None:
+            handle = _short_document_handle(doc_obj)
+            sec = None
+            if sc is not None and isinstance(getattr(sc, 'metadata', None), dict):
+                sec = sc.metadata.get('section') or sc.metadata.get('section_title')
+            if sec:
+                sec_str = str(sec).strip()
+                if len(sec_str) > 26:
+                    sec_str = f"{sec_str[:24].rstrip()}…"
+                return f"{handle} · {sec_str}", doc_id, None
+            return handle, doc_id, role_info.get('chunk_idx')
+
+        p_dom = (peer_domain or '').strip()
+        if p_dom and current_domain and p_dom.lower() != current_domain.lower():
+            return p_dom, None, None
+        return '', None, None
 
     if db_node is not None:
         try:
-            for edge in db_node.outgoing_edges.select_related('target', 'target__domain').all():
+            for edge in db_node.outgoing_edges.select_related('target', 'target__domain', 'target__source_chunk').all():
                 tgt = edge.target
                 key = (tgt.slug, edge.relationship_type)
                 seen_out.add(key)
-                role_info = _parse_slug_role(tgt.slug)
+                tgt_dom = tgt.domain.name if tgt.domain else ''
+                badge, d_id, c_idx = _compute_badge(tgt.slug, peer_node=tgt, peer_domain=tgt_dom)
                 meta = REL_DISPLAY_META.get(edge.relationship_type, REL_DISPLAY_META['RELATED_TO'])
                 just = (edge.justification or '').strip()
                 outgoing.append({
                     'slug': tgt.slug,
                     'title': clean_human_title(tgt.title, tgt.slug),
-                    'domain': tgt.domain.name if tgt.domain else '',
+                    'domain': tgt_dom,
                     'relationship_type': edge.relationship_type,
                     'rel_label': meta['label'],
                     'justification': just,
-                    'short_badge': role_info['short_badge'],
+                    'short_badge': badge,
+                    '_doc_id': d_id,
+                    '_chunk_idx': c_idx,
                     'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
                 })
 
-            for edge in db_node.incoming_edges.select_related('source', 'source__domain').all():
+            for edge in db_node.incoming_edges.select_related('source', 'source__domain', 'source__source_chunk').all():
                 src = edge.source
                 seen_in.add(src.slug)
-                role_info = _parse_slug_role(src.slug)
+                src_dom = src.domain.name if src.domain else ''
+                badge, d_id, c_idx = _compute_badge(src.slug, peer_node=src, peer_domain=src_dom)
                 meta = REL_DISPLAY_META.get(edge.relationship_type, REL_DISPLAY_META['RELATED_TO'])
                 just = (edge.justification or '').strip()
                 incoming.append({
                     'slug': src.slug,
                     'title': clean_human_title(src.title, src.slug),
-                    'domain': src.domain.name if src.domain else '',
+                    'domain': src_dom,
                     'relationship_type': edge.relationship_type,
                     'rel_label': meta['label'],
                     'justification': just,
-                    'short_badge': role_info['short_badge'],
+                    'short_badge': badge,
+                    '_doc_id': d_id,
+                    '_chunk_idx': c_idx,
                     'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
                 })
         except Exception as exc:
@@ -337,7 +422,7 @@ def build_concept_connections(
             just = (match.group('just') or '').strip()
             if tgt_slug != slug and (tgt_slug, rel_t) not in seen_out:
                 seen_out.add((tgt_slug, rel_t))
-                role_info = _parse_slug_role(tgt_slug)
+                badge, d_id, c_idx = _compute_badge(tgt_slug)
                 meta = REL_DISPLAY_META.get(rel_t, REL_DISPLAY_META['RELATED_TO'])
                 outgoing.append({
                     'slug': tgt_slug,
@@ -346,7 +431,9 @@ def build_concept_connections(
                     'relationship_type': rel_t,
                     'rel_label': meta['label'],
                     'justification': just,
-                    'short_badge': role_info['short_badge'],
+                    'short_badge': badge,
+                    '_doc_id': d_id,
+                    '_chunk_idx': c_idx,
                     'is_caution': any(k in just.lower() for k in _CAUTION_KEYWORDS),
                 })
 
@@ -357,7 +444,7 @@ def build_concept_connections(
             label = (m.group(2) or tgt_slug).strip()
             if tgt_slug and tgt_slug != slug and tgt_slug not in already_linked_out:
                 already_linked_out.add(tgt_slug)
-                role_info = _parse_slug_role(tgt_slug)
+                badge, d_id, c_idx = _compute_badge(tgt_slug)
                 outgoing.append({
                     'slug': tgt_slug,
                     'title': clean_human_title(label, tgt_slug),
@@ -365,7 +452,9 @@ def build_concept_connections(
                     'relationship_type': 'WIKILINK',
                     'rel_label': 'Inline Reference',
                     'justification': '',
-                    'short_badge': role_info['short_badge'],
+                    'short_badge': badge,
+                    '_doc_id': d_id,
+                    '_chunk_idx': c_idx,
                     'is_caution': False,
                 })
 
@@ -375,7 +464,7 @@ def build_concept_connections(
         if not bl_slug or bl_slug in seen_in:
             continue
         seen_in.add(bl_slug)
-        role_info = _parse_slug_role(bl_slug)
+        badge, d_id, c_idx = _compute_badge(bl_slug)
         incoming.append({
             'slug': bl_slug,
             'title': bl.get('title') or clean_human_title(bl_slug, bl_slug),
@@ -383,9 +472,26 @@ def build_concept_connections(
             'relationship_type': 'WIKILINK',
             'rel_label': 'Referenced In Text',
             'justification': bl.get('snippet', ''),
-            'short_badge': role_info['short_badge'],
+            'short_badge': badge,
+            '_doc_id': d_id,
+            '_chunk_idx': c_idx,
             'is_caution': False,
         })
+
+    # Disambiguate chunk readings ONLY when 2+ cards in the same list share an identical source handle
+    for conn_list in (incoming, outgoing):
+        counts: dict[tuple[str, int], int] = {}
+        for item in conn_list:
+            d_id = item.get('_doc_id')
+            c_idx = item.get('_chunk_idx')
+            if item.get('short_badge') and d_id is not None and c_idx is not None:
+                counts[(item['short_badge'], d_id)] = counts.get((item['short_badge'], d_id), 0) + 1
+        for item in conn_list:
+            d_id = item.pop('_doc_id', None)
+            c_idx = item.pop('_chunk_idx', None)
+            if item.get('short_badge') and d_id is not None and c_idx is not None:
+                if counts.get((item['short_badge'], d_id), 0) > 1:
+                    item['short_badge'] = f"{item['short_badge']} (chunk {c_idx})"
 
     return {'outgoing': outgoing, 'incoming': incoming}
 
@@ -527,9 +633,11 @@ def _enrich_concept_page_metadata(page_dict: dict[str, Any]) -> dict[str, Any]:
                 .first()
             )
             parent_wiki_slug = parent_toc.slug if parent_toc else f"doc-{doc.id}"
-            chunk_label = role_info.get('chunk_label')
-            if not chunk_label and db_node and db_node.source_chunk and isinstance(db_node.source_chunk.metadata, dict):
+            chunk_label = None
+            if db_node and db_node.source_chunk and isinstance(db_node.source_chunk.metadata, dict):
                 chunk_label = db_node.source_chunk.metadata.get('section') or db_node.source_chunk.metadata.get('section_title')
+            if not chunk_label:
+                chunk_label = role_info.get('chunk_label')
             source_document = {
                 'doc_id': doc.id,
                 'title': clean_human_title(doc.title, parent_wiki_slug),
