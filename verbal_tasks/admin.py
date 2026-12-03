@@ -84,6 +84,7 @@ class TaskRecordAdmin(admin.ModelAdmin):
         'enqueued_at',
         'worker_id',
     )
+    ordering = ('-enqueued_at',)
     list_filter = (
         'status',
         'queue_name',
