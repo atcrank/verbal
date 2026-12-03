@@ -433,8 +433,12 @@ class AIService:
             if hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
 
-        from .torch_compat import patch_transformers_allocator_warmup
+        from .torch_compat import (
+            patch_safetensors_pread_loading,
+            patch_transformers_allocator_warmup,
+        )
         patch_transformers_allocator_warmup(force_import=True)
+        patch_safetensors_pread_loading(force_import=True)
 
         quant_mode = "nf4"
         compute_dtype_pref = "auto"
