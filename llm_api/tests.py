@@ -2787,6 +2787,147 @@ class WS47CudaDriverCompatAndVRAMFittingTests(TestCase):
             self.assertEqual(mock_load_emb.call_args.kwargs.get("device"), "cpu")
 
 
+class WS52SafetensorsPreadLoadingTests(TestCase):
+    """
+    WS52: transformers 5.21.0 hardcodes safe_open(backend="mmap") on Linux, which reserves
+    commit charge for the whole checkpoint (24 GB for Gemma 4 12B) and fails with ENOMEM.
+    The shim rewrites mmap -> pread so tensors stream one slice at a time.
+    """
 
+    def setUp(self):
+        import safetensors
+        import transformers.integrations.accelerate as acc
+        import transformers.modeling_layers as ml
+        import transformers.modeling_utils as mu
+        self._st, self._mu, self._ml, self._acc = safetensors, mu, ml, acc
+        self._orig_st = safetensors.safe_open
+        self._orig_mu = mu.safe_open
+        self._orig_ml = ml.safe_open
+        self._orig_acc = acc.safe_open
 
+    def tearDown(self):
+        self._st.safe_open = self._orig_st
+        self._mu.safe_open = self._orig_mu
+        self._ml.safe_open = self._orig_ml
+        self._acc.safe_open = self._orig_acc
+
+    def _install_with_fake(self, fake):
+        from llm_api.torch_compat import patch_safetensors_pread_loading
+        self._mu.safe_open = fake
+        self._ml.safe_open = fake
+        self._acc.safe_open = fake
+        patch_safetensors_pread_loading(force_import=True)
+
+    def test_patch_rebinds_symbols_and_is_idempotent(self):
+        from llm_api.torch_compat import patch_safetensors_pread_loading
+        patch_safetensors_pread_loading(force_import=True)
+        first = self._mu.safe_open
+        self.assertTrue(getattr(self._st.safe_open, "_verbal_ws52_wrapped", False))
+        self.assertTrue(getattr(first, "_verbal_ws52_wrapped", False))
+        self.assertTrue(getattr(self._ml.safe_open, "_verbal_ws52_wrapped", False))
+        self.assertTrue(getattr(self._acc.safe_open, "_verbal_ws52_wrapped", False))
+        patch_safetensors_pread_loading(force_import=True)
+        self.assertIs(self._mu.safe_open, first)
+
+    def test_mmap_and_default_backends_rewritten_to_pread(self):
+        from unittest.mock import MagicMock, patch
+        fake = MagicMock(return_value="handle")
+        with patch.dict(os.environ, {"VERBAL_SAFETENSORS_BACKEND": ""}, clear=False):
+            self._install_with_fake(fake)
+            self._mu.safe_open("/x.safetensors", framework="pt", device="cpu", backend="mmap")
+            self.assertEqual(fake.call_args.kwargs["backend"], "pread")
+            self._mu.safe_open("/x.safetensors", framework="pt")
+            self.assertEqual(fake.call_args.kwargs["backend"], "pread")
+            # Explicit non-mmap backends (e.g. MPS pread) are preserved verbatim
+            self._ml.safe_open("/x.safetensors", framework="pt", device="mps", backend="pread")
+            self.assertEqual(fake.call_args.kwargs["device"], "mps")
+            self.assertEqual(fake.call_args.kwargs["backend"], "pread")
+
+    def test_env_opt_out_restores_mmap(self):
+        from unittest.mock import MagicMock, patch
+        fake = MagicMock(return_value="handle")
+        with patch.dict(os.environ, {"VERBAL_SAFETENSORS_BACKEND": "mmap"}, clear=False):
+            self._install_with_fake(fake)
+            self._mu.safe_open("/x.safetensors", framework="pt", device="cpu", backend="mmap")
+            self.assertEqual(fake.call_args.kwargs["backend"], "mmap")
+
+    def test_falls_back_when_safetensors_rejects_backend_kwarg(self):
+        from unittest.mock import patch
+        calls = []
+
+        def old_safe_open(*args, **kwargs):
+            calls.append(dict(kwargs))
+            if "backend" in kwargs:
+                raise TypeError("unexpected keyword argument 'backend'")
+            return "legacy-handle"
+
+        with patch.dict(os.environ, {"VERBAL_SAFETENSORS_BACKEND": ""}, clear=False):
+            self._install_with_fake(old_safe_open)
+            result = self._mu.safe_open("/x.safetensors", framework="pt", device="cpu", backend="mmap")
+        self.assertEqual(result, "legacy-handle")
+        self.assertEqual(calls[0]["backend"], "pread")
+        self.assertNotIn("backend", calls[-1])
+
+    def test_real_safetensors_roundtrip_through_patched_symbol(self):
+        import tempfile
+        import torch
+        from safetensors.torch import save_file
+        from llm_api.torch_compat import patch_safetensors_pread_loading
+
+        patch_safetensors_pread_loading(force_import=True)
+        expected = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as tf:
+            save_file({"layer.weight": expected}, tf.name)
+            handle = self._mu.safe_open(tf.name, framework="pt", device="cpu", backend="mmap")
+            pointers = {handle}  # transformers stores handles in a set
+            loaded = handle.get_slice("layer.weight")[...]
+            handle.__exit__(None, None, None)
+        self.assertEqual(len(pointers), 1)
+        self.assertTrue(torch.equal(loaded, expected))
+
+    def test_load_models_applies_pread_patch_before_from_pretrained(self):
+        from unittest.mock import MagicMock, patch
+        from llm_api.ai_service import AIService
+        from llm_api.diagnostics import HuggingFaceCacheStatus
+        from llm_api.models import LocalAIModel, SystemConfiguration
+
+        local_mod = LocalAIModel.objects.create(
+            name="Gemma 4 12B",
+            hf_model_id="google/gemma-4-12B-it",
+            quantization_mode=LocalAIModel.QuantizationMode.NF4,
+            compute_dtype="bfloat16",
+        )
+        cfg = SystemConfiguration.get_solo()
+        cfg.hosting_backend = "pytorch"
+        cfg.active_local_model = local_mod
+        cfg.save()
+
+        service = AIService()
+        service.role = "inference"
+        fake_model = MagicMock()
+        fake_model.named_modules.return_value = []
+        fake_tok = MagicMock(pad_token_id=0, eos_token_id=1)
+        fake_tok.convert_tokens_to_ids.return_value = 106
+        order = []
+
+        def fake_from_pretrained(model_id, **kwargs):
+            order.append(("from_pretrained", getattr(self._mu.safe_open, "_verbal_ws52_wrapped", False)))
+            return fake_model
+
+        # Unwrap before load_models() to prove load_models() itself re-applies the pread shim
+        self._mu.safe_open = getattr(self._mu.safe_open, "_verbal_inner_fn", self._mu.safe_open)
+        self.assertFalse(getattr(self._mu.safe_open, "_verbal_ws52_wrapped", False))
+
+        cached_ok = HuggingFaceCacheStatus(
+            model_id="google/gemma-4-12B-it", cached_on_disk=True, cache_path="/tmp/x", detail="Cached"
+        )
+        with patch("torch.cuda.is_available", return_value=False), \
+             patch("llm_api.diagnostics.check_hf_model_cached", return_value=cached_ok), \
+             patch("transformers.AutoTokenizer.from_pretrained", return_value=fake_tok), \
+             patch("transformers.AutoModelForCausalLM.from_pretrained", side_effect=fake_from_pretrained), \
+             patch("outlines.models.transformers.Transformers", return_value=MagicMock()):
+            service.load_models()
+
+        self.assertEqual(service.load_state, "loaded")
+        self.assertEqual(order, [("from_pretrained", True)])
 

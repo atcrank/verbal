@@ -41,6 +41,7 @@
 * [2026-12-01] [Security/UI/Deployment] WS49: Schema Action Governance Enforcement, Admin Lockdown Labeling, and Grips Wiki Static/Content Rendering (Status: completed) -> [../ws49_schema_governance_and_wiki_static_rendering.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws49_schema_governance_and_wiki_static_rendering.md)
 * [2026-12-02] [UI/Epistemology/Grips] WS50: Grips Wiki Source Provenance, Relational Scope Statements, Epistemic Grounding Inspector, Unified Connections, and Explorer Sidebar (Status: completed) -> [../ws50_wiki_provenance_connections_grounding_and_sidebar.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws50_wiki_provenance_connections_grounding_and_sidebar.md)
 * [2026-12-03] [Bug/UI/Benchmarking] WS51: Benchmarking Studio Model Discovery, Runtime Switching, Authentic Scoring, Atomic Standard Candle, and Synthetic Scenario Hardening (Status: completed) -> [../ws51_benchmarking_models_scoring_and_generators.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws51_benchmarking_models_scoring_and_generators.md)
+* [2026-12-03] [Bug/Inference/Host RAM] WS52: Safetensors `pread` Streaming for Large Checkpoint Loading (Gemma 4 12B `mmap` ENOMEM) (Status: completed) -> [../ws52_safetensors_pread_large_checkpoint_loading.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws52_safetensors_pread_large_checkpoint_loading.md)
 
 
 
