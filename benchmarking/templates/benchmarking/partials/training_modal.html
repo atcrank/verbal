@@ -40,9 +40,11 @@
                     <div style="flex: 2;">
                         <label class="form-label" for="train_base_model">Base Foundation Model</label>
                         <select name="base_model_id" id="train_base_model" class="form-select">
-                            <option value="google/gemma-4-E2B-it" selected>google/gemma-4-E2B-it (Local)</option>
-                            <option value="Qwen/Qwen2.5-7B-Instruct">Qwen/Qwen2.5-7B-Instruct</option>
-                            <option value="meta-llama/Llama-3.1-8B-Instruct">meta-llama/Llama-3.1-8B-Instruct</option>
+                            {% for m in trainable_models %}
+                            <option value="{{ m.hf_model_id }}" {% if forloop.first %}selected{% endif %}>{{ m.name }} ({{ m.hf_model_id }})</option>
+                            {% empty %}
+                            <option value="google/gemma-4-E2B-it" selected>google/gemma-4-E2B-it (Default Fallback)</option>
+                            {% endfor %}
                         </select>
                     </div>
                     <div style="flex: 2;">

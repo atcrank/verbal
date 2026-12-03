@@ -73,48 +73,150 @@ def evaluate_metric(ai_service, prompt_template, num_sequences=5, **kwargs):
         return -1.0, 0.0
 
 
-def _switch_active_model(experiment, log_callback):
+def resolve_experiment_model(model_identifier: str | None):
+    """
+    Resolves a Studio/API model identifier ('current', 'local:<id>', 'mini:<id>',
+    hf_model_id, or model name) to (LocalAIModel | None, MiniModel | None, canonical_id).
+
+    >>> resolve_experiment_model("current")
+    (None, None, 'current')
+    >>> resolve_experiment_model("")
+    (None, None, 'current')
+    """
+    raw = (model_identifier or "").strip()
+    if not raw or raw.lower() == "current":
+        return None, None, "current"
+
+    from llm_api.models import LocalAIModel, MiniModel
+
+    if raw.lower().startswith("mini:"):
+        pk_part = raw.split(":", 1)[1].strip()
+        if pk_part.isdigit():
+            mm = MiniModel.objects.filter(pk=int(pk_part)).first()
+            if mm is not None:
+                return None, mm, mm.name or mm.gguf_filename
+
+    if raw.lower().startswith("local:"):
+        pk_part = raw.split(":", 1)[1].strip()
+        if pk_part.isdigit():
+            lm = LocalAIModel.objects.filter(pk=int(pk_part)).first()
+            if lm is not None:
+                return lm, None, lm.hf_model_id or lm.name
+
+    lm = (
+        LocalAIModel.objects.filter(hf_model_id__iexact=raw).first()
+        or LocalAIModel.objects.filter(name__iexact=raw).first()
+    )
+    if lm is not None:
+        return lm, None, lm.hf_model_id or lm.name
+
+    mm = (
+        MiniModel.objects.filter(gguf_filename__iexact=raw).first()
+        or MiniModel.objects.filter(name__iexact=raw).first()
+    )
+    if mm is not None:
+        return None, mm, mm.name or mm.gguf_filename
+
+    return None, None, raw
+
+
+def switch_experiment_runtime(experiment, log_callback=None, config_override: dict | None = None):
     """Switches the globally active AI model and hosting backend if the experiment demands it."""
-    config_dict = experiment.configuration or {}
-    desired_backend = config_dict.get('hosting_backend')
-    
-    from llm_api.models import SystemConfiguration, LocalAIModel
+    if log_callback is None:
+        def log_callback(_msg):
+            pass
+
+    from django.conf import settings
+    from llm_api.models import LocalAIModel, MiniModel, SystemConfiguration
+
+    config_dict = config_override if config_override is not None else (experiment.configuration or {})
+    desired_backend = (config_dict.get("hosting_backend") or "").strip().lower() or None
+
     system_config = SystemConfiguration.get_solo()
-    
+    if system_config is None:
+        return
+
+    target_model = experiment.selected_model
+    mini_model = None
+    mini_id = config_dict.get("mini_model_id")
+    if mini_id and str(mini_id).isdigit():
+        mini_model = MiniModel.objects.filter(pk=int(mini_id)).first()
+
+    if target_model is None and mini_model is None:
+        raw_model_ref = config_dict.get("ai_model_id") or config_dict.get("target_model")
+        if raw_model_ref and str(raw_model_ref).lower() != "current":
+            target_model, mini_model, _ = resolve_experiment_model(str(raw_model_ref))
+
+    valid_backends = set(SystemConfiguration.HostingBackend.values)
+    sync_enabled = bool(getattr(settings, "ENABLE_HOSTING_BACKEND_SYNC", True))
+
     backend_changed = False
     model_changed = False
-    
-    if desired_backend and system_config and system_config.hosting_backend != desired_backend:
-        log_callback(f"⚠️ Switching Hosting Backend from '{system_config.hosting_backend}' to '{desired_backend}'...")
+
+    if (
+        desired_backend
+        and desired_backend in valid_backends
+        and system_config.hosting_backend != desired_backend
+        and (target_model is not None or mini_model is not None or sync_enabled)
+    ):
+        log_callback(f"Switching Hosting Backend from '{system_config.hosting_backend}' to '{desired_backend}'...")
         system_config.hosting_backend = desired_backend
         backend_changed = True
-        
-    if experiment.selected_model and system_config:
-        target_model = experiment.selected_model
-        backend = desired_backend or system_config.hosting_backend
-        
-        if backend == 'ollama':
-            if system_config.active_ollama_model != target_model:
+
+    effective_backend = (
+        desired_backend if (desired_backend and desired_backend in valid_backends) else system_config.hosting_backend
+    )
+
+    if mini_model is not None:
+        if system_config.active_mini_model_id != mini_model.id:
+            system_config.active_mini_model = mini_model
+            model_changed = True
+        if desired_backend == "llamacpp" and system_config.hosting_backend != "llamacpp":
+            system_config.hosting_backend = "llamacpp"
+            backend_changed = True
+    elif target_model is not None:
+        if effective_backend == "ollama":
+            if system_config.active_ollama_model_id != target_model.id:
                 system_config.active_ollama_model = target_model
                 model_changed = True
-        elif backend == 'vllm':
-            if system_config.active_vllm_model != target_model:
+        elif effective_backend == "vllm":
+            if system_config.active_vllm_model_id != target_model.id:
                 system_config.active_vllm_model = target_model
                 model_changed = True
+        elif effective_backend == "llamacpp":
+            if system_config.active_llamacpp_model_id != target_model.id:
+                system_config.active_llamacpp_model = target_model
+                model_changed = True
         else:
-            if system_config.active_local_model != target_model:
+            if system_config.active_local_model_id != target_model.id:
                 system_config.active_local_model = target_model
                 model_changed = True
 
-            
+    active_role = getattr(settings, "VERBAL_ROLE", None) or os.environ.get("VERBAL_ROLE", "standalone")
+    can_reload_in_process = active_role in ("standalone", "inference")
+
     if backend_changed or model_changed:
         system_config.save()
-        service_registry.reload_ai_service()
-        log_callback(f"✅ Active backend is now '{system_config.hosting_backend}', model set to {experiment.selected_model.name if experiment.selected_model else 'None'}")
-    else:
-        current_model_id = getattr(service_registry.ai_service, 'model_id', None)
-        if experiment.selected_model and current_model_id != experiment.selected_model.hf_model_id:
+        if can_reload_in_process and getattr(service_registry, "_ai_service", None) is not None:
             service_registry.reload_ai_service()
+        chosen_label = (
+            mini_model.name
+            if mini_model is not None
+            else (target_model.name if target_model is not None else "Active Default")
+        )
+        log_callback(f"Active backend is now '{system_config.hosting_backend}', model set to {chosen_label}")
+    elif (
+        can_reload_in_process
+        and target_model is not None
+        and getattr(service_registry, "_ai_service", None) is not None
+    ):
+        current_model_id = getattr(service_registry._ai_service, "model_id", None)
+        if current_model_id != target_model.hf_model_id:
+            service_registry.reload_ai_service()
+
+
+def _switch_active_model(experiment, log_callback):
+    return switch_experiment_runtime(experiment, log_callback=log_callback)
 
 
 def _ingest_test_corpus(corpus, rag_service, rag_strategy, chunk_size_override, chunk_overlap_override, log_callback):
@@ -184,12 +286,12 @@ def _calculate_semantic_similarity(embeddings, generated_text: str, ideal_answer
     return 0.0
 
 
-def _evaluate_llm_metrics(ai_service, rag_strategy, rag_text_block, question, cleaned_response):
+def _evaluate_llm_metrics(ai_service, rag_strategy, rag_text_block, question, cleaned_response, num_sequences: int = 5):
     """Runs LLM-as-a-judge for Faithfulness and Relevance metrics."""
     faith_score = -1.0
     faith_success = 0.0
     
-    if rag_strategy != 'none':
+    if rag_strategy != 'none' and rag_text_block:
         faith_prompt = """
         You are a strict judge. Evaluate if the ANSWER is derived ONLY from the CONTEXT. 
         Score 1 to 5. 
@@ -198,7 +300,7 @@ def _evaluate_llm_metrics(ai_service, rag_strategy, rag_text_block, question, cl
         ANSWER: {answer}
         """
         faith_score, faith_success = evaluate_metric(
-            ai_service, faith_prompt, 
+            ai_service, faith_prompt, num_sequences=num_sequences,
             context=rag_text_block[:2000], answer=cleaned_response
         )
 
@@ -210,7 +312,7 @@ def _evaluate_llm_metrics(ai_service, rag_strategy, rag_text_block, question, cl
     ANSWER: {answer}
     """
     rel_score, rel_success = evaluate_metric(
-        ai_service, rel_prompt, 
+        ai_service, rel_prompt, num_sequences=num_sequences,
         question=question, answer=cleaned_response
     )
     

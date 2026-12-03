@@ -1295,6 +1295,14 @@ def _make_action_node(step: ReasoningStep, root_mapping: Dict[int, int]):
     return action_node
 
 
+from pydantic import BaseModel, Field
+
+
+class EvaluationStepResult(BaseModel):
+    reasoning: str = Field(description="Reasoning for the evaluation result.")
+    passed: bool = Field(description="True if the evaluation criteria is met, False otherwise.")
+
+
 def _make_eval_node(step: ReasoningStep, root_mapping: Dict[int, int]):
     """
     Creates an evaluation node function closure for a given ReasoningStep.
@@ -1317,11 +1325,8 @@ def _make_eval_node(step: ReasoningStep, root_mapping: Dict[int, int]):
         if should_evaluate:
             from llm_api.apps import service_registry
             ai_service = service_registry.ai_service
-            
-            from pydantic import BaseModel, Field
-            class EvaluationResult(BaseModel):
-                passed: bool = Field(description="True if the evaluation criteria is met, False otherwise.")
-                reasoning: str = Field(description="Reasoning for the evaluation result.")
+
+            EvaluationResult = EvaluationStepResult
             
             import copy
             messages = []

@@ -571,6 +571,14 @@ def openai_chat_completions(request, payload: OpenAIChatCompletionIn):
                             response_schema = getattr(gt, schema_name)
                     except ImportError:
                         pass
+
+                if response_schema == schema_dict:
+                    try:
+                        import metacognition.compiler as mc
+                        if hasattr(mc, schema_name):
+                            response_schema = getattr(mc, schema_name)
+                    except ImportError:
+                        pass
             
             result = service_registry.ai_service.generate_outline(
                 messages=messages,

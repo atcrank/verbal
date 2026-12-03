@@ -1950,6 +1950,274 @@ class ScenarioGroupAdminTests(TestCase):
         self.assertIn("100% Train", html)
 
 
+class WS51BenchmarkingModelsScoringAndGeneratorTests(TestCase):
+    """
+    Verification suite for WS51:
+    1. SyntheticQA & ScenarioEvaluation field order, prefix sanitization, and placeholder rejection.
+    2. Cross-codebase structured schema audit (EvaluationResult, ResearchEvaluation, etc.).
+    3. Atomic create_standard_candle rollback on failure + source_doc linking.
+    4. Dynamic LocalAIModel + MiniModel discovery in Benchmarking Studio & QLoRA modal.
+    5. Runtime model switching and authentic embedding cosine + LLM-judge scoring in Studio runs.
+    """
+
+    def setUp(self):
+        self.user = User.objects.create_superuser(
+            username="ws51_admin",
+            email="ws51@verbal.local",
+            password="password123",
+        )
+        self.client.force_login(self.user)
+
+    def test_synthetic_qa_sanitizes_prefixes_and_rejects_void_placeholders(self):
+        from pydantic import ValidationError
+        from benchmarking.generators import ScenarioEvaluation, SyntheticQA
+
+        # 1. Schema field ordering prevents Outlines token-1 label bleed and blind rubber-stamping
+        self.assertEqual(list(SyntheticQA.model_fields.keys())[0], "type")
+        self.assertEqual(list(ScenarioEvaluation.model_fields.keys()), ["reasoning", "passed"])
+
+        # 2. Salvageable Outlines/Markdown prefix artifacts are stripped cleanly
+        dirty_cases = [
+            (
+                "]Factoid: What is the primary purpose of regression adjustments on matched-pair differences?",
+                "]To remove conditional biases remaining after matching or subclassification.",
+                "What is the primary purpose of regression adjustments on matched-pair differences?",
+                "To remove conditional biases remaining after matching or subclassification.",
+            ),
+            (
+                ",Factoid: How many subclasses typically remove 90% of confounding bias?",
+                ",,Five propensity score subclasses typically remove over 90% of bias.",
+                "How many subclasses typically remove 90% of confounding bias?",
+                "Five propensity score subclasses typically remove over 90% of bias.",
+            ),
+            (
+                ".Reasoning: Why must propensity scores be estimated without viewing outcomes?",
+                ":text: Outcome-blind design preserves objectivity akin to randomized experiments.",
+                "Why must propensity scores be estimated without viewing outcomes?",
+                "Outcome-blind design preserves objectivity akin to randomized experiments.",
+            ),
+        ]
+        for raw_q, raw_a, exp_q, exp_a in dirty_cases:
+            qa = SyntheticQA(
+                type="Factoid",
+                question=raw_q,
+                answer=raw_a,
+                keywords=["propensity", "bias"],
+            )
+            self.assertEqual(qa.question, exp_q)
+            self.assertEqual(qa.answer, exp_a)
+
+        # 3. Void / template placeholder strings must be rejected outright
+        void_pairs = [
+            (":# Factoid Question", "#: Ideal Answer:"),
+            ("## Reasoning Question:", "### Ideal Answer:"),
+            (":text:", "Valid grounded answer with several meaningful words."),
+            ("What is propensity score overlap in observational studies?", "#: Ideal Answer:"),
+            (",,,,", "...."),
+        ]
+        for bad_q, bad_a in void_pairs:
+            with self.assertRaises(ValidationError, msg=f"Should reject void pair: {(bad_q, bad_a)}"):
+                SyntheticQA(
+                    type="Factoid",
+                    question=bad_q,
+                    answer=bad_a,
+                    keywords=["overlap"],
+                )
+
+    def test_other_structured_schemas_place_reasoning_first_and_clean_research_queries(self):
+        from metacognition.actions import (
+            DifficultPromptEvaluation,
+            EvaluateConceptNeighborsResult,
+            EvaluateCrossDomainResult,
+            ResearchEvaluation,
+        )
+        from metacognition.compiler import EvaluationStepResult
+
+        self.assertEqual(list(EvaluationStepResult.model_fields.keys()), ["reasoning", "passed"])
+        self.assertEqual(list(EvaluateConceptNeighborsResult.model_fields.keys()), ["justification", "decision"])
+        self.assertEqual(list(EvaluateCrossDomainResult.model_fields.keys()), ["justification", "is_related"])
+
+        res_eval = ResearchEvaluation(
+            reasoning="Need propensity overlap documentation.",
+            status="SEARCHING",
+            rag_queries=["]propensity score overlap", ":query: positivity assumption", ",,", ":# query"],
+            grips_queries=[",Factoid: randomized block experiment"],
+        )
+        self.assertEqual(res_eval.rag_queries, ["propensity score overlap", "positivity assumption"])
+        self.assertEqual(res_eval.grips_queries, ["randomized block experiment"])
+
+        diff_eval = DifficultPromptEvaluation(
+            reasoning="Check internal glossary.",
+            action="KNOWLEDGE_SEARCH",
+            search_queries=[":text: back-door criterion", "..."],
+        )
+        self.assertEqual(diff_eval.search_queries, ["back-door criterion"])
+
+    def test_create_standard_candle_rolls_back_atomically_on_ingestion_failure(self):
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from django.core.management import call_command
+        from background_resources.models import ReadingStrategy
+
+        with tempfile.TemporaryDirectory() as media_tmp, self.settings(MEDIA_ROOT=media_tmp):
+            ScenarioGroup.objects.filter(name="Standard Candle Validation Set").delete()
+            mock_rag = MagicMock()
+
+            # 1. Simulate mid-command ingestion failure -> NO empty ScenarioGroup may remain
+            with patch("benchmarking.management.commands.create_standard_candle.service_registry") as mock_reg, \
+                 patch.object(ReadingStrategy, "read_document", side_effect=RuntimeError("Embedding cache missing")):
+                mock_reg.rag_service = mock_rag
+                with self.assertRaises(RuntimeError):
+                    call_command("create_standard_candle")
+
+            self.assertFalse(
+                ScenarioGroup.objects.filter(name="Standard Candle Validation Set").exists(),
+                "Failed create_standard_candle must roll back rather than leaving an empty ScenarioGroup.",
+            )
+
+            # 2. Clean run links all 6 scenarios AND binds source_doc on each scenario
+            with patch("benchmarking.management.commands.create_standard_candle.service_registry") as mock_reg, \
+                 patch.object(ReadingStrategy, "read_document", return_value=None):
+                mock_reg.rag_service = mock_rag
+                call_command("create_standard_candle")
+
+            group = ScenarioGroup.objects.get(name="Standard Candle Validation Set")
+            self.assertEqual(group.scenarios.count(), 6)
+            for sc in group.scenarios.all():
+                self.assertIsNotNone(sc.source_doc_id)
+
+    def test_studio_renders_configured_local_and_mini_models_without_hardcoded_list(self):
+        from llm_api.models import LocalAIModel, MiniModel
+
+        LocalAIModel.objects.all().delete()
+        MiniModel.objects.all().delete()
+
+        m1 = LocalAIModel.objects.create(
+            name="Gemma 4 E4B Local",
+            hf_model_id="google/gemma-4-E4B-it",
+            quantization_mode="nf4",
+        )
+        m2 = LocalAIModel.objects.create(
+            name="Gemma 4 12B Local",
+            hf_model_id="google/gemma-4-12B-it",
+            quantization_mode="nf4",
+        )
+        mm = MiniModel.objects.create(
+            name="Gemma 4 E2B GGUF",
+            gguf_filename="Gemma-4-e2B-Q5_K_M.gguf",
+            is_active=True,
+        )
+
+        res = self.client.get("/benchmarking/studio/")
+        self.assertEqual(res.status_code, 200)
+        html = res.content.decode("utf-8")
+
+        self.assertIn(m1.name, html)
+        self.assertIn(m1.hf_model_id, html)
+        self.assertIn(m2.name, html)
+        self.assertIn(m2.hf_model_id, html)
+        self.assertIn(mm.name, html)
+        self.assertIn('value="llamacpp"', html)
+
+        # Hardcoded unconfigured models must NOT appear in Target Models or QLoRA modal
+        self.assertNotIn("mistralai/Mistral-7B-Instruct-v0.3", html)
+        self.assertNotIn("meta-llama/Llama-3.1-8B-Instruct", html)
+
+    def test_studio_run_binds_selected_model_switches_runtime_and_computes_real_scores(self):
+        from unittest.mock import MagicMock, patch
+        from benchmarking.runner import EvaluationScore
+        from llm_api.models import LocalAIModel, SystemConfiguration
+
+        target_model = LocalAIModel.objects.create(
+            name="Gemma 4 E4B Target",
+            hf_model_id="google/gemma-4-E4B-it",
+            quantization_mode="nf4",
+        )
+        group = ScenarioGroup.objects.create(name="WS51 Scoring Suite")
+        sc_exact = BenchmarkScenario.objects.create(
+            question="What blocks back-door paths in a causal DAG?",
+            ideal_answer="Conditioning on a valid adjustment set blocks back-door paths.",
+            expected_keywords=["adjustment", "back-door"],
+        )
+        sc_poor = BenchmarkScenario.objects.create(
+            question="How does instrumental variable estimation handle unmeasured confounding?",
+            ideal_answer="An exogenous instrument affects outcomes solely through the treatment.",
+            expected_keywords=["exogenous", "instrument"],
+        )
+        group.scenarios.add(sc_exact, sc_poor)
+
+        with self.settings(ENABLE_HOSTING_BACKEND_SYNC=False):
+            post_res = self.client.post(
+                "/benchmarking/api/run/",
+                data={
+                    "investigation_mode": "new",
+                    "new_investigation_name": "WS51 Authentic Matrix",
+                    "experiment_name": "Gemma 4 Eval",
+                    "model_ids": [target_model.hf_model_id],
+                    "hosting_backends": ["pytorch"],
+                    "rag_strategies": ["none"],
+                    "scenario_group_id": str(group.id),
+                },
+            )
+            self.assertEqual(post_res.status_code, 200)
+            exp = Experiment.objects.get(investigation__name="WS51 Authentic Matrix")
+            self.assertEqual(exp.selected_model_id, target_model.id)
+            run = BenchmarkRun.objects.get(experiment=exp)
+
+            mock_ai = MagicMock()
+            responses_iter = iter([
+                ["Conditioning on a valid adjustment set blocks back-door paths."],
+                ["Unrelated weather forecast commentary."],
+            ])
+            mock_ai.generate_response2.side_effect = lambda **kw: next(responses_iter)
+            mock_ai.clean_response.side_effect = lambda s: s
+
+            # Judge scores: 5/5 -> 1.0 for exact answer, 1/5 -> 0.0 for poor answer (proving no 0.95 constant!)
+            judge_iter = iter([
+                [EvaluationScore(reasoning="Directly and accurately answers the question.", score=5)],
+                [EvaluationScore(reasoning="Completely off-topic.", score=1)],
+            ])
+            mock_ai.generate_outline.side_effect = lambda **kw: next(judge_iter)
+
+            mock_rag = MagicMock()
+
+            def fake_embed(text):
+                if "adjustment" in text:
+                    return [1.0, 0.0, 0.0]
+                if "exogenous" in text:
+                    return [0.0, 1.0, 0.0]
+                return [0.0, 0.0, 1.0]  # orthogonal to ideal_answer for sc_poor!
+
+            mock_rag.embeddings.embed_query.side_effect = fake_embed
+
+            with patch("benchmarking.views.service_registry") as mock_views_reg, \
+                 patch("benchmarking.runner.service_registry") as mock_runner_reg:
+                mock_views_reg.ai_service = mock_ai
+                mock_views_reg.rag_service = mock_rag
+                mock_views_reg.grips_service = None
+                mock_runner_reg.ai_service = mock_ai
+                mock_runner_reg.rag_service = mock_rag
+
+                stream_res = self.client.get(f"/benchmarking/stream/{run.id}/")
+                _ = b"".join(stream_res.streaming_content)
+
+            sys_cfg = SystemConfiguration.get_solo()
+            self.assertEqual(sys_cfg.active_local_model_id, target_model.id)
+
+            r_exact = BenchmarkResult.objects.get(run=run, scenario=sc_exact)
+            r_poor = BenchmarkResult.objects.get(run=run, scenario=sc_poor)
+            self.assertAlmostEqual(r_exact.semantic_score, 1.0, places=4)
+            self.assertAlmostEqual(r_poor.semantic_score, 0.0, places=4)
+            self.assertAlmostEqual(r_exact.relevance_score, 1.0, places=4)
+            self.assertAlmostEqual(r_poor.relevance_score, 0.0, places=4)
+
+            run.refresh_from_db()
+            self.assertAlmostEqual(run.average_semantic_score, 0.5, places=4)
+            self.assertAlmostEqual(run.average_relevance, 0.5, places=4)
+            self.assertAlmostEqual(run.eval_success_rate, 1.0, places=4)
+
+
+
 
 
 

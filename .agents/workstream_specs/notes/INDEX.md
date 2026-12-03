@@ -40,6 +40,7 @@
 * [2026-12-01] [Architecture/Enduring] Blueprint `_call`/`_eval` Polarity, Terminal Deliverables & `TURN`/`TRACE` Isolation (Status: enduring) -> [20261201_blueprint_eval_polarity_and_turn_trace_isolation.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261201_blueprint_eval_polarity_and_turn_trace_isolation.md)
 * [2026-12-01] [Security/UI/Deployment] WS49: Schema Action Governance Enforcement, Admin Lockdown Labeling, and Grips Wiki Static/Content Rendering (Status: completed) -> [../ws49_schema_governance_and_wiki_static_rendering.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws49_schema_governance_and_wiki_static_rendering.md)
 * [2026-12-02] [UI/Epistemology/Grips] WS50: Grips Wiki Source Provenance, Relational Scope Statements, Epistemic Grounding Inspector, Unified Connections, and Explorer Sidebar (Status: completed) -> [../ws50_wiki_provenance_connections_grounding_and_sidebar.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws50_wiki_provenance_connections_grounding_and_sidebar.md)
+* [2026-12-03] [Bug/UI/Benchmarking] WS51: Benchmarking Studio Model Discovery, Runtime Switching, Authentic Scoring, Atomic Standard Candle, and Synthetic Scenario Hardening (Status: completed) -> [../ws51_benchmarking_models_scoring_and_generators.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws51_benchmarking_models_scoring_and_generators.md)
 
 
 

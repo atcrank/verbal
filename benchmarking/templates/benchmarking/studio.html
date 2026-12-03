@@ -164,30 +164,38 @@
                         </div>
                     </div>
 
-                    <!-- Variable 1: Target Models (Multi-Select) -->
+                    <!-- Variable 1: Target Models (Multi-Select from Configured LocalAIModel & MiniModel Catalog) -->
                     <div class="form-group">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.35rem;">
                             <label class="form-label" style="margin-bottom: 0;">Target Models</label>
-                            <span style="font-size: 0.72rem; color: var(--accent-primary); cursor: pointer;" onclick="toggleAllInGroup('model-checkboxes')">Toggle All</span>
+                            <div style="display: flex; gap: 0.65rem; align-items: center;">
+                                <a href="/admin/llm_api/localaimodel/" target="_blank" style="font-size: 0.7rem; color: var(--text-muted); text-decoration: none;" title="Configure Local AI Models in Admin">Manage Models</a>
+                                <span style="font-size: 0.72rem; color: var(--accent-primary); cursor: pointer;" onclick="toggleAllInGroup('model-checkboxes')">Toggle All</span>
+                            </div>
                         </div>
                         <div class="pill-checkbox-group" id="model-checkboxes">
-                            <label class="pill-checkbox">
+                            <label class="pill-checkbox" title="Evaluate whichever model is currently active in System Configuration">
                                 <input type="checkbox" name="model_ids" value="current" checked onchange="updateMatrixCalculations()">
                                 <span class="pill-content">Active Model ({{ active_model_id|default:"Default" }})</span>
                             </label>
-                            <label class="pill-checkbox">
-                                <input type="checkbox" name="model_ids" value="Qwen/Qwen2.5-7B-Instruct" onchange="updateMatrixCalculations()">
-                                <span class="pill-content">Qwen 2.5 7B</span>
+                            {% for m in local_models %}
+                            <label class="pill-checkbox" title="{{ m.hf_model_id|default:m.gguf_file_path }} ({{ m.get_quantization_mode_display }})">
+                                <input type="checkbox" name="model_ids" value="{{ m.hf_model_id|default:m.name }}" onchange="updateMatrixCalculations()">
+                                <span class="pill-content">{{ m.name }}{% if m.quantization_mode %} <small style="opacity: 0.72;">({{ m.quantization_mode|upper }})</small>{% endif %}</span>
                             </label>
-                            <label class="pill-checkbox">
-                                <input type="checkbox" name="model_ids" value="meta-llama/Llama-3.1-8B-Instruct" onchange="updateMatrixCalculations()">
-                                <span class="pill-content">Llama 3.1 8B</span>
+                            {% endfor %}
+                            {% for mm in mini_models %}
+                            <label class="pill-checkbox" title="CPU GGUF Mini-Model: {{ mm.gguf_filename }}">
+                                <input type="checkbox" name="model_ids" value="mini:{{ mm.id }}" onchange="updateMatrixCalculations()">
+                                <span class="pill-content">{{ mm.name|default:mm.gguf_filename }} <small style="opacity: 0.72;">(GGUF)</small></span>
                             </label>
-                            <label class="pill-checkbox">
-                                <input type="checkbox" name="model_ids" value="mistralai/Mistral-7B-Instruct-v0.3" onchange="updateMatrixCalculations()">
-                                <span class="pill-content">Mistral 7B</span>
-                            </label>
+                            {% endfor %}
                         </div>
+                        {% if not local_models and not mini_models %}
+                        <div style="font-size: 0.72rem; color: var(--text-muted); margin-top: 0.35rem;">
+                            No additional Local AI Models registered yet. Add models in <a href="/admin/llm_api/localaimodel/add/" target="_blank" style="color: var(--accent-primary);">Model Admin</a> to run multi-model comparisons.
+                        </div>
+                        {% endif %}
                     </div>
 
                     <!-- Variable 2: Hosting Backends (Multi-Select) -->
@@ -200,6 +208,10 @@
                             <label class="pill-checkbox">
                                 <input type="checkbox" name="hosting_backends" value="pytorch" checked onchange="updateMatrixCalculations()">
                                 <span class="pill-content">PyTorch (In-Process)</span>
+                            </label>
+                            <label class="pill-checkbox">
+                                <input type="checkbox" name="hosting_backends" value="llamacpp" onchange="updateMatrixCalculations()">
+                                <span class="pill-content">llama.cpp (CPU/GGUF)</span>
                             </label>
                             <label class="pill-checkbox">
                                 <input type="checkbox" name="hosting_backends" value="vllm" onchange="updateMatrixCalculations()">
