@@ -15,9 +15,15 @@ from django.views.decorators.http import require_GET, require_POST
 
 from background_resources.models import Document
 from llm_api.apps import service_registry
-from llm_api.models import LoRAAdapter
+from llm_api.models import LocalAIModel, LoRAAdapter, MiniModel
 from metacognition.datastar import DatastarSSE
 from .curation import curate_and_export_dataset, HarvestConfig
+from .runner import (
+    _calculate_semantic_similarity,
+    _evaluate_llm_metrics,
+    resolve_experiment_model,
+    switch_experiment_runtime,
+)
 from .hardware import (
     detect_hardware_profile,
     recommend_training_config,
@@ -111,6 +117,23 @@ def studio_view(request):
     total_runs_count = BenchmarkRun.objects.count()
 
     try:
+        local_models = list(LocalAIModel.objects.all().order_by("name", "id"))
+    except Exception as e:
+        logger.warning(f"Could not load LocalAIModels: {e}")
+        local_models = []
+
+    try:
+        mini_models = list(MiniModel.objects.filter(is_active=True).order_by("name", "id"))
+    except Exception as e:
+        logger.warning(f"Could not load MiniModels: {e}")
+        mini_models = []
+
+    trainable_models = [
+        m for m in local_models
+        if m.hf_model_id and not m.gguf_file_path and not str(m.quantization_mode).startswith("gguf")
+    ] or [m for m in local_models if m.hf_model_id]
+
+    try:
         from metacognition.models import CognitiveBlueprint
         blueprints = list(
             CognitiveBlueprint.objects.prefetch_related("steps", "steps__sub_blueprint").all().order_by("name")
@@ -129,6 +152,9 @@ def studio_view(request):
         "active_run_view": bool(latest_run and latest_run.results.all()),
         "active_model_id": active_model_id,
         "active_backend": active_backend,
+        "local_models": local_models,
+        "mini_models": mini_models,
+        "trainable_models": trainable_models,
         "datasets": datasets,
         "adapters": adapters,
         "blueprints": blueprints,
@@ -338,15 +364,17 @@ def run_benchmark_api(request):
         rag_strats = rag_strategies if rag_strategies else ["none"]
         total_combinations = len(model_ids) * len(hosting_backends) * len(rag_strats)
         for model_id in model_ids:
+            local_mod, mini_mod, canonical_model_id = resolve_experiment_model(model_id)
             for backend in hosting_backends:
+                eff_backend = "llamacpp" if (mini_mod is not None and backend == "pytorch" and len(hosting_backends) == 1) else backend
                 for rag_strat in rag_strats:
-                    m_short = model_id.split("/")[-1] if "/" in model_id else model_id
+                    m_short = canonical_model_id.split("/")[-1] if "/" in canonical_model_id else canonical_model_id
                     if total_combinations == 1:
                         exp_name = f"{experiment_name} ({bp_name})"
                     elif rag_strat == "none":
-                        exp_name = f"{experiment_name} ({bp_name} | {m_short} | {backend.upper()} | Zero RAG)"
+                        exp_name = f"{experiment_name} ({bp_name} | {m_short} | {eff_backend.upper()} | Zero RAG)"
                     else:
-                        exp_name = f"{experiment_name} ({bp_name} | {m_short} | {backend.upper()} | {rag_strat})"
+                        exp_name = f"{experiment_name} ({bp_name} | {m_short} | {eff_backend.upper()} | {rag_strat})"
 
                     config_snapshot = {
                         "generation_target": "blueprint",
@@ -354,16 +382,19 @@ def run_benchmark_api(request):
                         "blueprint_name": bp_name,
                         "max_steps": max_steps,
                         "multi_turn_mode": multi_turn_mode,
-                        "ai_model_id": model_id,
-                        "hosting_backend": backend,
+                        "ai_model_id": canonical_model_id,
+                        "hosting_backend": eff_backend,
                         "rag_strategy": rag_strat,
                         "chunk_size": chunk_size,
                         "iterations": iterations,
                     }
+                    if mini_mod is not None:
+                        config_snapshot["mini_model_id"] = mini_mod.id
                     exp = Experiment.objects.create(
                         investigation=investigation,
                         corpus=corpus,
                         scenario_group=scenario_group,
+                        selected_model=local_mod,
                         name=exp_name,
                         iterations=iterations,
                         configuration=config_snapshot,
@@ -377,7 +408,7 @@ def run_benchmark_api(request):
 
         if len(created_runs) == 1:
             stream_url = f"/benchmarking/stream/{created_runs[0].id}/"
-            subtitle = f"Target: Blueprint ({bp_name}) | Backend: {hosting_backends[0].upper()} | Model: {model_ids[0]}"
+            subtitle = f"Target: Blueprint ({bp_name}) | Backend: {created_runs[0].configuration_snapshot.get('hosting_backend', hosting_backends[0]).upper()} | Model: {created_runs[0].configuration_snapshot.get('ai_model_id', model_ids[0])}"
             header = f"Launching Run #{created_runs[0].id}: {created_runs[0].experiment.name}"
         else:
             stream_url = f"/benchmarking/stream/investigation/{investigation.id}/"
@@ -388,26 +419,31 @@ def run_benchmark_api(request):
         # Standard Direct LLM Cartesian product
         total_combinations = len(model_ids) * len(hosting_backends) * len(rag_strategies)
         for model_id in model_ids:
+            local_mod, mini_mod, canonical_model_id = resolve_experiment_model(model_id)
             for backend in hosting_backends:
+                eff_backend = "llamacpp" if (mini_mod is not None and backend == "pytorch" and len(hosting_backends) == 1) else backend
                 for rag in rag_strategies:
-                    m_short = model_id.split("/")[-1] if "/" in model_id else model_id
+                    m_short = canonical_model_id.split("/")[-1] if "/" in canonical_model_id else canonical_model_id
                     if total_combinations == 1:
                         exp_name = experiment_name
                     else:
-                        exp_name = f"{experiment_name} ({m_short} | {backend.upper()} | {rag})"
+                        exp_name = f"{experiment_name} ({m_short} | {eff_backend.upper()} | {rag})"
 
                     config_snapshot = {
                         "generation_target": "direct",
-                        "ai_model_id": model_id,
-                        "hosting_backend": backend,
+                        "ai_model_id": canonical_model_id,
+                        "hosting_backend": eff_backend,
                         "rag_strategy": rag,
                         "chunk_size": chunk_size,
                         "iterations": iterations,
                     }
+                    if mini_mod is not None:
+                        config_snapshot["mini_model_id"] = mini_mod.id
                     exp = Experiment.objects.create(
                         investigation=investigation,
                         corpus=corpus,
                         scenario_group=scenario_group,
+                        selected_model=local_mod,
                         name=exp_name,
                         iterations=iterations,
                         configuration=config_snapshot,
@@ -422,7 +458,7 @@ def run_benchmark_api(request):
         # If single run, stream that run directly; if matrix, stream investigation matrix
         if len(created_runs) == 1:
             stream_url = f"/benchmarking/stream/{created_runs[0].id}/"
-            subtitle = f"Target: {hosting_backends[0].upper()} | Model: {model_ids[0]} | Strategy: {rag_strategies[0]}"
+            subtitle = f"Target: {created_runs[0].configuration_snapshot.get('hosting_backend', hosting_backends[0]).upper()} | Model: {created_runs[0].configuration_snapshot.get('ai_model_id', model_ids[0])} | Strategy: {rag_strategies[0]}"
             header = f"Launching Run #{created_runs[0].id}: {created_runs[0].experiment.name}"
         else:
             stream_url = f"/benchmarking/stream/investigation/{investigation.id}/"
@@ -557,22 +593,59 @@ def _execute_single_scenario(run, scenario, ai_service, conversation_ref=None):
             traj_metrics["defect_reason"] = generation_error or "empty_response"
 
     elapsed = time.perf_counter() - start_t
+    hits: list[str] = []
+    is_error_response = bool(
+        "defect" in traj_metrics
+        or "error" in traj_metrics
+        or not candidate_response
+        or candidate_response.startswith(("GenerationFailed:", "Blueprint Error:", "Blueprint Execution Exception:", "[Defect:"))
+    )
 
-    if "defect" in traj_metrics:
+    if is_error_response:
         rag_score = 0.0
-        sem_score = 0.0
-        faith_score = 0.0
-        rel_score = 0.0
+        sem_score = -1.0 if "GenerationFailed:" in candidate_response else 0.0
+        faith_score = None
+        rel_score = None
     else:
-        # Keyword recall
+        # 1. Grounding Keyword Recall
         check_text = raw_retrieved_text if raw_retrieved_text else candidate_response
-        hits = [k for k in scenario.expected_keywords if k.lower() in check_text.lower()]
+        hits = [k for k in (scenario.expected_keywords or []) if k.lower() in check_text.lower()]
         rag_score = len(hits) / len(scenario.expected_keywords) if scenario.expected_keywords else 1.0
 
-        # Scores
-        sem_score = 0.90 if scenario.ideal_response else 0.50
-        faith_score = 0.90 if raw_retrieved_text else 0.70
-        rel_score = 0.95
+        # 2. Authentic Embedding Cosine Similarity against Ideal Answer
+        sem_score = 0.0
+        rag_svc = getattr(service_registry, "rag_service", None)
+        embeddings = getattr(rag_svc, "embeddings", None) if rag_svc is not None else None
+        if scenario.ideal_response and embeddings is not None:
+            try:
+                raw_sim = _calculate_semantic_similarity(embeddings, candidate_response, scenario.ideal_response)
+                sem_score = max(0.0, min(1.0, float(raw_sim)))
+            except Exception as emb_err:
+                logger.warning("Semantic similarity calculation failed in run %s: %s", run.id, emb_err)
+                sem_score = 0.0
+
+        # 3. Authentic LLM-as-a-Judge Faithfulness & Relevance
+        faith_score = None
+        rel_score = None
+        if ai_service is not None and hasattr(ai_service, "generate_outline"):
+            eff_strat = config.get("rag_strategy", "none") if raw_retrieved_text else "none"
+            try:
+                f_val, f_succ, r_val, r_succ = _evaluate_llm_metrics(
+                    ai_service=ai_service,
+                    rag_strategy=eff_strat,
+                    rag_text_block=raw_retrieved_text,
+                    question=scenario.question,
+                    cleaned_response=candidate_response,
+                    num_sequences=2,
+                )
+                if f_val >= 0.0:
+                    faith_score = float(f_val)
+                if r_val >= 0.0:
+                    rel_score = float(r_val)
+                eval_rates = [r_succ] + ([f_succ] if eff_strat != "none" else [])
+                traj_metrics["eval_success_rate"] = sum(eval_rates) / len(eval_rates)
+            except Exception as judge_err:
+                logger.warning("LLM-as-a-judge evaluation skipped in run %s: %s", run.id, judge_err)
 
     extra_metrics = {
         "latency": elapsed,
@@ -595,6 +668,45 @@ def _execute_single_scenario(run, scenario, ai_service, conversation_ref=None):
         extra_metrics=extra_metrics,
     )
     return res
+
+
+def _compute_run_aggregates(results: list[BenchmarkResult]) -> tuple[float, float, float | None, float | None, float | None]:
+    """Computes (avg_rag, avg_sem, avg_faith, avg_rel, avg_eval_success) across a run's results."""
+    if not results:
+        return 0.0, 0.0, None, None, None
+
+    rag_vals = [r.rag_recall_score for r in results if r.rag_recall_score is not None]
+    sem_vals = [r.semantic_score for r in results if r.semantic_score is not None and r.semantic_score >= 0.0]
+    faith_vals = [r.faithfulness_score for r in results if r.faithfulness_score is not None and r.faithfulness_score >= 0.0]
+    rel_vals = [r.relevance_score for r in results if r.relevance_score is not None and r.relevance_score >= 0.0]
+    eval_rates = [
+        float(r.extra_metrics["eval_success_rate"])
+        for r in results
+        if isinstance(r.extra_metrics, dict) and r.extra_metrics.get("eval_success_rate") is not None
+    ]
+
+    avg_rag = sum(rag_vals) / len(rag_vals) if rag_vals else 0.0
+    avg_sem = (
+        sum(sem_vals) / len(sem_vals)
+        if sem_vals
+        else (min(r.semantic_score for r in results if r.semantic_score is not None) if results else 0.0)
+    )
+    avg_faith = sum(faith_vals) / len(faith_vals) if faith_vals else None
+    avg_rel = sum(rel_vals) / len(rel_vals) if rel_vals else None
+    avg_eval_succ = sum(eval_rates) / len(eval_rates) if eval_rates else None
+    return avg_rag, avg_sem, avg_faith, avg_rel, avg_eval_succ
+
+
+def _persist_run_aggregates(run: BenchmarkRun, results: list[BenchmarkResult]):
+    avg_rag, avg_sem, avg_faith, avg_rel, avg_eval_succ = _compute_run_aggregates(results)
+    run.average_rag_score = avg_rag
+    run.average_semantic_score = avg_sem
+    run.average_faithfulness = avg_faith
+    run.average_relevance = avg_rel
+    if avg_eval_succ is not None:
+        run.eval_success_rate = avg_eval_succ
+    run.save()
+    return avg_rag, avg_sem, avg_faith, avg_rel
 
 
 def stream_benchmark_run(request, run_id: int):
@@ -646,11 +758,11 @@ def stream_benchmark_run(request, run_id: int):
                 yield DatastarSSE.merge_fragments(frag, selector="#run-monitor", merge_mode="morph")
                 return
 
-            # Initialize AI service if available
+            config = run.configuration_snapshot or experiment.configuration or {}
+            switch_experiment_runtime(experiment, config_override=config)
             ai_service = getattr(service_registry, "ai_service", None)
             created_results = list(existing_results)
 
-            config = run.configuration_snapshot or experiment.configuration or {}
             multi_turn_mode = config.get("multi_turn_mode", "isolated").lower()
             conversation_ref = None
             if config.get("generation_target") == "blueprint" and multi_turn_mode == "chained":
@@ -672,14 +784,12 @@ def stream_benchmark_run(request, run_id: int):
                     res = _execute_single_scenario(run, scenario, ai_service, conversation_ref=conversation_ref)
                     created_results.append(res)
 
-                # Compute current averages
-                avg_rag = sum(r.rag_score or 0 for r in created_results) / len(created_results)
-                avg_sem = sum(r.semantic_score or 0 for r in created_results) / len(created_results)
-                avg_faith = sum(r.faithfulness or 0 for r in created_results) / len(created_results)
-                avg_rel = sum(r.relevance or 0 for r in created_results) / len(created_results)
+                avg_rag, avg_sem, avg_faith, avg_rel, _ = _compute_run_aggregates(created_results)
                 percent = int((index / total_scenarios) * 100)
 
                 is_final = index == total_scenarios
+                if is_final:
+                    _persist_run_aggregates(run, created_results)
                 context = {
                     "run": run,
                     "status": "COMPLETED" if is_final else "RUNNING",
@@ -799,6 +909,12 @@ def stream_investigation_matrix(request, investigation_id: int):
                     continue
 
                 config = run.configuration_snapshot or exp.configuration or {}
+                switch_experiment_runtime(
+                    exp,
+                    log_callback=lambda m: event_logs.insert(0, {"time": timezone.now().strftime("%H:%M:%S"), "message": m}),
+                    config_override=config,
+                )
+                ai_service = getattr(service_registry, "ai_service", None)
                 multi_turn_mode = config.get("multi_turn_mode", "isolated").lower()
                 conversation_ref = None
                 if config.get("generation_target") == "blueprint" and multi_turn_mode == "chained":
@@ -812,7 +928,8 @@ def stream_investigation_matrix(request, investigation_id: int):
                             title=f"Benchmark Run #{run.id}: {exp.name[:45]}"
                         )
 
-                avg_rag = avg_sem = avg_faith = avg_rel = 0.0
+                avg_rag = avg_sem = 0.0
+                avg_faith = avg_rel = None
 
                 for s_idx, scenario in enumerate(scenarios, start=1):
                     already_done = any(r.scenario_id == scenario.id for r in created_results)
@@ -821,10 +938,7 @@ def stream_investigation_matrix(request, investigation_id: int):
                         created_results.append(res)
 
                     if created_results:
-                        avg_rag = sum(r.rag_score or 0 for r in created_results) / len(created_results)
-                        avg_sem = sum(r.semantic_score or 0 for r in created_results) / len(created_results)
-                        avg_faith = sum(r.faithfulness or 0 for r in created_results) / len(created_results)
-                        avg_rel = sum(r.relevance or 0 for r in created_results) / len(created_results)
+                        avg_rag, avg_sem, avg_faith, avg_rel, _ = _compute_run_aggregates(created_results)
 
                     scorecard_rows[exp_idx - 1]["avg_rag"] = avg_rag
                     scorecard_rows[exp_idx - 1]["avg_sem"] = avg_sem
@@ -850,11 +964,7 @@ def stream_investigation_matrix(request, investigation_id: int):
                     html = render(request, "benchmarking/partials/matrix_progress.html", context).content.decode("utf-8")
                     yield DatastarSSE.merge_fragments(html, selector="#run-monitor", merge_mode="morph")
 
-                run.average_rag_score = avg_rag
-                run.average_semantic_score = avg_sem
-                run.average_faithfulness = avg_faith
-                run.average_relevance = avg_rel
-                run.save()
+                avg_rag, avg_sem, avg_faith, avg_rel = _persist_run_aggregates(run, created_results)
 
                 scorecard_rows[exp_idx - 1]["status"] = "COMPLETED"
                 scorecard_rows[exp_idx - 1]["is_active"] = False

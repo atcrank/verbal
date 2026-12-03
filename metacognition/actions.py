@@ -2,12 +2,33 @@ import logging
 logger = logging.getLogger(__name__)
 
 import os
+import re
 import stat
 import subprocess
 from typing import Literal, List, Optional, Union, Annotated, get_args, get_origin
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from django.conf import settings
 from llm_api.apps import service_registry
+
+
+_QUERY_PREFIX_ARTIFACT_RE = re.compile(
+    r"^(?:[\s\]\[,:;.#*\->`]+|(?:factoid|reasoning|query|text|rag|grips)\s*[:\-]+\s*)+",
+    re.IGNORECASE,
+)
+
+
+def _clean_structured_queries(raw_list) -> list[str]:
+    if not raw_list:
+        return []
+    if isinstance(raw_list, str):
+        raw_list = [raw_list]
+    cleaned: list[str] = []
+    for item in raw_list:
+        q = _QUERY_PREFIX_ARTIFACT_RE.sub("", str(item or "").strip()).strip()
+        q = re.sub(r"^[\s\]\[,:;.#*\->`]+", "", q).strip()
+        if q and len(re.findall(r"[A-Za-z0-9]{2,}", q)) >= 1 and q.lower() not in {"query", "text", "none", "n/a"}:
+            cleaned.append(q)
+    return cleaned
 
 
 # ==========================================
@@ -31,6 +52,11 @@ class ResearchEvaluation(BaseModel):
     ))
     rag_queries: List[str] = Field(default_factory=list, description="Targeted queries for searching source documents.")
     grips_queries: List[str] = Field(default_factory=list, description="Targeted queries for searching the conceptual knowledge graph.")
+
+    @field_validator("rag_queries", "grips_queries", mode="before")
+    @classmethod
+    def sanitize_queries(cls, v):
+        return _clean_structured_queries(v)
 
 def handle_research(state: dict, llm_output: ResearchEvaluation) -> dict:
     if llm_output.status == "SUFFICIENT":
@@ -85,6 +111,11 @@ class DifficultPromptEvaluation(BaseModel):
                                                 description="If KNOWLEDGE_SEARCH, provide 1-3 targeted search queries to query the internal knowledge base.")
     clarification_question: Optional[str] = Field(default="",
                                                   description="If ASK_USER, provide the exact question to ask the user.")
+
+    @field_validator("search_queries", mode="before")
+    @classmethod
+    def sanitize_search_queries(cls, v):
+        return _clean_structured_queries(v)
 
 
 def handle_difficult_prompt(state: dict, llm_output: DifficultPromptEvaluation) -> dict:
@@ -1024,8 +1055,8 @@ def handle_create_concept_nodes_tool(state: dict, params: dict) -> str:
     return f"Successfully created {created_count} ConceptNodes."
 
 class EvaluateConceptNeighborsResult(BaseModel):
-    decision: str = Field(description="ENUM: [MERGE, EDGE, DISTINCT]")
     justification: str = Field(description="Explanation for the relationship or merge decision.")
+    decision: str = Field(description="ENUM: [MERGE, EDGE, DISTINCT]")
 
 def handle_evaluate_concept_neighbors_tool(state: dict, params: dict) -> str:
     from grips.models import ConceptNode, KnowledgeEdge
@@ -1064,8 +1095,8 @@ def handle_evaluate_concept_neighbors_tool(state: dict, params: dict) -> str:
         return f"Unknown decision: {decision}"
 
 class EvaluateCrossDomainResult(BaseModel):
-    is_related: bool = Field(description="True if they share underlying principles or are analogous.")
     justification: str = Field(description="Explanation of the cross-domain analogy.")
+    is_related: bool = Field(description="True if they share underlying principles or are analogous.")
 
 def handle_evaluate_cross_domain_tool(state: dict, params: dict) -> str:
     from grips.models import ConceptNode, KnowledgeEdge

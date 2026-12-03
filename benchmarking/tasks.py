@@ -171,7 +171,8 @@ def task_execute_benchmark_run(run_id: int):
     import logging
     from django.db import connection, close_old_connections
     from benchmarking.models import BenchmarkRun, BenchmarkResult
-    from benchmarking.views import _execute_single_scenario
+    from benchmarking.runner import switch_experiment_runtime
+    from benchmarking.views import _execute_single_scenario, _persist_run_aggregates
     from llm_api.apps import service_registry
 
     logger = logging.getLogger(__name__)
@@ -197,10 +198,11 @@ def task_execute_benchmark_run(run_id: int):
     if len(existing_results) >= len(scenarios):
         return f"Run {run_id} already completed ({len(existing_results)} results)."
 
+    config = run.configuration_snapshot or experiment.configuration or {}
+    switch_experiment_runtime(experiment, config_override=config)
     ai_service = getattr(service_registry, "ai_service", None)
     created_results = list(existing_results)
 
-    config = run.configuration_snapshot or experiment.configuration or {}
     multi_turn_mode = config.get("multi_turn_mode", "isolated").lower()
     conversation_ref = None
     if config.get("generation_target") == "blueprint" and multi_turn_mode == "chained":
@@ -225,11 +227,7 @@ def task_execute_benchmark_run(run_id: int):
                 close_old_connections()
 
     if created_results:
-        run.average_rag_score = sum(r.rag_score or 0 for r in created_results) / len(created_results)
-        run.average_semantic_score = sum(r.semantic_score or 0 for r in created_results) / len(created_results)
-        run.average_faithfulness = sum(r.faithfulness or 0 for r in created_results) / len(created_results)
-        run.average_relevance = sum(r.relevance or 0 for r in created_results) / len(created_results)
-        run.save()
+        _persist_run_aggregates(run, created_results)
 
     return f"Run {run_id} finished: {len(created_results)}/{len(scenarios)} scenarios executed."
 

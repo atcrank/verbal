@@ -212,17 +212,30 @@ def create_benchmark_scenario(state: dict, params: dict) -> str:
     """Creates a new BenchmarkScenario from the agent's analysis."""
     try:
         from benchmarking.models import BenchmarkScenario, ScenarioGroup
+        question = str(params.get("question") or "").strip()
+        ideal_answer = str(params.get("ideal_answer") or "").strip()
+        raw_kws = params.get("expected_keywords") or []
+        if isinstance(raw_kws, str):
+            expected_keywords = [k.strip() for k in raw_kws.split(",") if k.strip()]
+        elif isinstance(raw_kws, list):
+            expected_keywords = [str(k).strip() for k in raw_kws if str(k).strip()]
+        else:
+            expected_keywords = []
+
+        if not question or not ideal_answer:
+            return "Error: Both 'question' and 'ideal_answer' are required to create a BenchmarkScenario."
+
         scenario = BenchmarkScenario.objects.create(
-            question=params.get("question", ""),
-            ideal_answer=params.get("ideal_answer", ""),
-            expected_keywords=params.get("expected_keywords", ""),
+            question=question,
+            ideal_answer=ideal_answer,
+            expected_keywords=expected_keywords,
         )
-        
+
         group_name = params.get("group_name")
         if group_name:
             group, _ = ScenarioGroup.objects.get_or_create(name=group_name)
             group.scenarios.add(scenario)
-            
+
         return f"Created scenario '{scenario.question[:60]}...' (id={scenario.id})."
     except Exception as e:
         return f"Failed to create scenario: {e}"
@@ -1333,16 +1346,6 @@ def read_benchmark_topic(state: dict, params: dict) -> str:
     if df.empty:
         return "No data for this investigation."
     return df.to_string()
-
-def create_benchmark_scenario(state: dict, params: dict) -> str:
-    """Creates a new scenario for benchmarking."""
-    question = params.get("question")
-    from benchmarking.models import BenchmarkScenario
-    try:
-        sc, created = BenchmarkScenario.objects.get_or_create(question=question)
-        return f"Scenario created/exists with ID: {sc.id}"
-    except Exception as e:
-        return f"Failed to create scenario: {e}"
 
 def search_rag_chunks(state: dict, params: dict) -> str:
     query = params.get("query", "")
