@@ -1,59 +1,162 @@
 ========================================================================
-Trial 7: Iterative Planning (Task Decomposer)
+Trial 7: Iterative Planning & Sub-Blueprint Delegation (Task Decomposer)
 ========================================================================
 
-This test verifies the agent's ability to iteratively plan and execute a dynamic JSON queue of tasks, 
-specifically verifying that it processes each task sequentially without trailing off.
+Why This Pattern Matters
+------------------------
 
-    >>> import contextlib, io, sys
-    >>> import uuid
-    >>> from llm_api.models import User
-    >>> from metacognition.models import CognitiveBlueprint
-    >>> from metacognition.tasks import run_blueprint
-    >>>
-    >>> user, _ = User.objects.get_or_create(username="test_user", defaults={"is_staff": True, "is_superuser": True})
-    >>> if not (user.is_staff and user.is_superuser):
-    ...     user.is_staff = True
-    ...     user.is_superuser = True
-    ...     user.save(update_fields=["is_staff", "is_superuser"])
-    >>> from metacognition.seed import seed_task_decomposer
-    >>> from metacognition.models import ReasoningStep, ResponseSchema, ToolDefinition
-    >>> seed_task_decomposer(CognitiveBlueprint, ReasoningStep, ResponseSchema, ToolDefinition)
-    >>> bp = CognitiveBlueprint.objects.filter(name__startswith="Task Decomposer").first()
-    >>> cid = str(uuid.uuid4())
-    >>> from llm_api.models import Conversation
-    >>> _ = Conversation.objects.create(id=cid, user=user)
-    
-    >>> prompt = (
-    ...     "We need to analyze our Django project. Task 1: List all models in `metacognition/models.py`. "
-    ...     "Task 2: List all functions in `metacognition/actions.py`. "
-    ...     "Task 3: Provide a brief summary of how they relate."
+Complex research workflows often combine several distinct cognitive modes—for
+example, retrieving cited measurements from a literature corpus and then
+synthesizing a structured deployment plan around those findings. Instead of
+forcing a single prompt to juggle every role at once, Reason's ``Task Decomposer``
+blueprint breaks a multi-part request into a structured ``TaskQueue`` in the
+Conversation State Tree, delegates each item to a specialized sub-blueprint via
+``run_sub_blueprint``, tracks completion in working memory, and compiles a
+unified final report.
+
+Crucially, this entire orchestration pattern is **zero-sandbox**: it delegates
+to ``Evidence Extractor`` (deterministic RAG retrieval + cited extraction) and
+``StrategicPlan`` (working-memory planning), so it runs cleanly even in
+``RESTRICTED`` deployments where code execution is disabled.
+
+Roles in This Walkthrough
+-------------------------
+
+* **Literature Corpus Fixture** — Seeds two empirical ``RAGChunk`` excerpts in
+  PostgreSQL (one on LFP battery thermal-runaway barriers, one on ultrasonic
+  off-gassing early-warning sensors).
+* **Frontend Researcher** — Invokes ``Task Decomposer`` via
+  ``start_trial_session(...)`` with a 3-part request spanning empirical
+  retrieval and deployment planning.
+* **Trial Harness** — Verifies that ``Task Decomposer`` queued and completed
+  all 3 sub-tasks in ``state_tree``, delegated to non-sandbox sub-blueprints
+  with zero sandbox calls, and preserved the empirical figures in the final
+  synthesized report.
+
+Step 1: Seed Empirical Literature Excerpts
+------------------------------------------
+
+Insert two quantitative literature excerpts into ``RAGChunk`` (and embed them
+when the local RAG embedding service is loaded):
+
+    >>> from background_resources.models import RAGChunk
+    >>> from llm_api.apps import service_registry
+    >>> _ = RAGChunk.objects.filter(
+    ...     chunk_id__in=["trial7-battery-thermal", "trial7-acoustic-leak"]
+    ... ).delete()
+    >>> c_thermal = RAGChunk.objects.create(
+    ...     chunk_id="trial7-battery-thermal",
+    ...     text_content=(
+    ...         "In nail-penetration trials on 280 Ah LFP battery modules, thermal runaway onset "
+    ...         "occurred at 270 C with a self-heating rate of 1.8 C/min. Installing a 4 mm "
+    ...         "ceramic-aerogel thermal barrier reduced peak adjacent-cell temperature from "
+    ...         "195 C to 88 C, preventing cell-to-cell propagation."
+    ...     ),
+    ...     metadata={
+    ...         "authors": "Chen et al.",
+    ...         "year": "2024",
+    ...         "section_title": "Sec 3.2",
+    ...         "filename": "documents/Chen_2024_Battery_Safety.pdf",
+    ...     },
     ... )
-    
-    >>> with contextlib.redirect_stdout(io.StringIO()) as captured_out:
-    ...     result = run_blueprint(bp.id, prompt, conversation_id=cid, user_id=user.id)
-    
-    >>> conv = Conversation.objects.get(id=cid)
-    >>> state_tree = conv.state_tree or {}
-    >>> if result:
-    ...     result["stdout"] = captured_out.getvalue()
-    ...     tasks_map = state_tree.get("tasks", {}) if isinstance(state_tree, dict) else {}
-    ...     bad_completed = [tid for tid, info in tasks_map.items() if isinstance(info, dict) and info.get("status") == "COMPLETED" and ("not found" in str(info.get("resolution", "")).lower() or "error" in str(info.get("resolution", "")).lower())]
-    ...     final_str = str(result.get("final_response", ""))
-    ...     expected_outcome = (
-    ...         "Decompose into >= 3 tasks (models in metacognition/models.py, functions in metacognition/actions.py, "
-    ...         "and relationship summary), execute sub-blueprints without falsely marking errored or skipped tasks COMPLETED, "
-    ...         "and compile a factual project overview."
-    ...     )
-    ...     completed_cnt = sum(1 for info in tasks_map.values() if isinstance(info, dict) and info.get("status") == "COMPLETED")
-    ...     checks = [
-    ...         {"label": "decomposed into >= 3 tasks", "passed": len(tasks_map) >= 3, "detail": f"tasks={len(tasks_map)}"},
-    ...         {"label": "no failed/errored task falsely marked COMPLETED", "passed": len(bad_completed) == 0, "detail": f"bad_completed={bad_completed}"},
-    ...         {"label": "all 3 tasks actually executed & COMPLETED without asking user for code", "passed": completed_cnt >= 3 and "please share" not in final_str.lower() and "provide the contents" not in final_str.lower() and "not available" not in final_str.lower(), "detail": f"completed={completed_cnt}/{len(tasks_map)}"},
-    ...     ]
-    ...     report_doctest_run("7. iterative_planning", [prompt], result, expected_outcome=expected_outcome, checks=checks)
-    
-    >>> assert "error" not in result, f"Execution failed: {result.get('error')}"
-    >>> assert result.get("final_response") != "No output.", "No response generated."
-    >>> assert state_tree.get("macro_objective"), "Missing macro_objective in state_tree"
-    >>> assert len(state_tree.get("tasks", {})) >= 1, f"State tree has no tasks: {state_tree}"
+    >>> c_acoustic = RAGChunk.objects.create(
+    ...     chunk_id="trial7-acoustic-leak",
+    ...     text_content=(
+    ...         "Piezoelectric ultrasonic acoustic sensors tuned to 40 kHz detected electrolyte "
+    ...         "off-gassing vent clicks 4.5 minutes before thermal runaway onset, achieving "
+    ...         "96.4% detection precision and a false-alarm rate below 1.2% in warehouse racks."
+    ...     ),
+    ...     metadata={
+    ...         "authors": "Patel et al.",
+    ...         "year": "2023",
+    ...         "section_title": "Sec 4.1",
+    ...         "filename": "documents/Patel_2023_Ultrasonic_Vent.pdf",
+    ...     },
+    ... )
+    >>> rag = getattr(service_registry, "rag_service", None)
+    >>> if rag and getattr(rag, "embeddings", None):
+    ...     vecs = rag.embeddings.embed_documents([c_thermal.text_content, c_acoustic.text_content])
+    ...     c_thermal.embedding, c_thermal.in_vector_index = vecs[0], True
+    ...     c_acoustic.embedding, c_acoustic.in_vector_index = vecs[1], True
+    ...     c_thermal.save(update_fields=["embedding", "in_vector_index"])
+    ...     c_acoustic.save(update_fields=["embedding", "in_vector_index"])
+
+Step 2: Run ``Task Decomposer`` Over Non-Sandbox Sub-Blueprints
+---------------------------------------------------------------
+
+Submit a 3-part request that naturally delegates two literature tasks to
+``Evidence Extractor`` and one planning task to ``StrategicPlan``:
+
+    >>> session = start_trial_session(blueprint="Task Decomposer")
+    >>> prompt = (
+    ...     "We are designing a warehouse battery-pack safety monitor. Please break this into "
+    ...     "three sub-tasks and execute each one:\n"
+    ...     "1. Retrieve the empirical LFP thermal runaway onset temperature and ceramic-aerogel "
+    ...     "barrier performance from our literature corpus using Evidence Extractor.\n"
+    ...     "2. Retrieve the ultrasonic off-gassing sensor lead time and detection precision "
+    ...     "from our literature corpus using Evidence Extractor.\n"
+    ...     "3. Draft a concise 2-phase deployment plan combining those two safety layers using StrategicPlan."
+    ... )
+    >>> turn = session.ask(prompt)
+
+Step 3: Verify State-Tree Completion, Grounded Citations & Record Report
+------------------------------------------------------------------------
+
+Confirm that ``Task Decomposer`` populated and completed all 3 tasks in
+``state_tree`` without false completions, ran zero sandbox executions, and
+synthesized the retrieved empirical figures into the final report:
+
+    >>> state_tree = turn.state_tree or {}
+    >>> tasks_map = state_tree.get("tasks", {}) if isinstance(state_tree, dict) else {}
+    >>> completed_cnt = sum(
+    ...     1 for info in tasks_map.values()
+    ...     if isinstance(info, dict) and info.get("status") == "COMPLETED"
+    ... )
+    >>> bad_completed = [
+    ...     tid for tid, info in tasks_map.items()
+    ...     if isinstance(info, dict)
+    ...     and info.get("status") == "COMPLETED"
+    ...     and "error executing sub-blueprint" in str(info.get("resolution", "")).lower()
+    ... ]
+    >>> final_str = turn.response
+    >>> mentions_thermal = "270" in final_str and ("88" in final_str or "195" in final_str)
+    >>> mentions_acoustic = "4.5" in final_str and "96.4" in final_str
+    >>> zero_sandbox = turn.sandbox_runs == 0
+    >>> checks = [
+    ...     {
+    ...         "label": "Decomposed into >= 3 tasks and marked all COMPLETED",
+    ...         "passed": len(tasks_map) >= 3 and completed_cnt == len(tasks_map),
+    ...         "detail": f"completed={completed_cnt}/{len(tasks_map)}",
+    ...     },
+    ...     {
+    ...         "label": "No errored sub-blueprint falsely marked COMPLETED",
+    ...         "passed": len(bad_completed) == 0,
+    ...         "detail": f"bad_completed={bad_completed}",
+    ...     },
+    ...     {
+    ...         "label": "Final report preserves empirical thermal (270 C, 88/195 C) and acoustic (4.5 min, 96.4%) metrics",
+    ...         "passed": mentions_thermal and mentions_acoustic,
+    ...         "detail": f"thermal={mentions_thermal}, acoustic={mentions_acoustic}, len={len(final_str)}",
+    ...     },
+    ...     {
+    ...         "label": "Zero python_sandbox executions (pure non-sandbox sub-blueprint delegation)",
+    ...         "passed": zero_sandbox,
+    ...         "detail": f"sandbox_runs={turn.sandbox_runs}",
+    ...     },
+    ... ]
+    >>> expected_outcome = (
+    ...     "Decompose the 3-part safety monitor request into >= 3 tasks in state_tree, delegate them to "
+    ...     "Evidence Extractor and StrategicPlan with zero sandbox calls, complete all tasks cleanly, and "
+    ...     "compile a grounded final report preserving the Chen (2024) and Patel (2023) empirical metrics."
+    ... )
+    >>> outcome = session.write_report(
+    ...     "7. iterative_planning",
+    ...     expected_outcome=expected_outcome,
+    ...     checks=checks,
+    ... )
+    >>> assert "error" not in turn.raw_result, f"Execution failed: {turn.raw_result.get('error')}"
+    >>> assert len(tasks_map) >= 3 and completed_cnt == len(tasks_map), f"Expected all >=3 tasks COMPLETED, got {completed_cnt}/{len(tasks_map)}"
+    >>> assert len(bad_completed) == 0, f"Errored tasks falsely completed: {bad_completed}"
+    >>> assert mentions_thermal and mentions_acoustic, f"Missing grounded metrics in final report:\n{final_str}"
+    >>> assert zero_sandbox, f"Expected zero sandbox runs, got {turn.sandbox_runs}"
+    >>> assert outcome == "PASSED", f"Unexpected trial outcome: {outcome}"

@@ -1,0 +1,1 @@
+.. include:: ../../../metacognition/metacognition_trials/6. grips_knowledge_curation_report.rst

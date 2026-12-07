@@ -78,6 +78,9 @@
 - [ ] [Launch/Hardening] WS33: Launch Hardening, Architectural Codification & Hygiene (Status: in-progress) -> [ws33_launch_hardening_and_architectural_codification.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws33_launch_hardening_and_architectural_codification.md)
   *Summary*: Codify enduring architectural invariants in notes and agent skills; purge legacy CeleryStatus; reconcile llm_api and sandbox_manager migrations; untrack documentation/build/ from git; consolidate multimodal checking; add model pre-warming in Fabric health-check; create local pre_push_check.sh; and archive historical workstream specs.
 
+- [ ] [Security/Feature] Retire `AIR_GAPPED` label and add Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
+  *Summary*: `AIR_GAPPED` is currently functionally identical to `RESTRICTED` and inaccurately implies OS/network isolation. Replace it with a genuine strictest tier that runs as a bare LLM host (straight chat only, blocking all model-invoked tools including model-generated RAG/DB searches, while preserving human-initiated drag-and-drop RAG in `demo_ui`).
+
 
 
 

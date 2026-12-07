@@ -1,35 +1,26 @@
 Using doctest
 -------------
 
-To use these testable documents, invoke:
+To run a single trial or the full suite against the running local inference server (port ``8001``) and ``verbal_sandbox`` container, invoke:
 
-> pytest metacognition/metacognition_trials/
+.. code-block:: bash
 
-Notes on use of "contextlib"
------------------------------
+   ../../py312/bin/pytest "metacognition/metacognition_trials/1. counting_letters.rst" --reuse-db -v
+   ../../py312/bin/pytest metacognition/metacognition_trials/ --reuse-db
 
-Doctests work by looking at the line immediately following a >>> command. If there is no text there, doctest expects that absolutely nothing will be printed to the console during the execution of that command.
-Because our run_blueprint function and the underlying AI/RAG services are intentionally heavily instrumented with print() statements (e.g., Initializing RAG Service..., 🪝 Received Execution Plan...), doctest sees all this terminal output, compares it to the "Expected nothing" implicitly defined in your .rst file, and flags it as a failure!
+Keep Roles Distinct & Hide Harness Boilerplate
+----------------------------------------------
+Each ``.rst`` trial serves both as an executable ``pytest`` doctest and as user-facing Sphinx documentation. Keep the three layers separate:
 
-We don't want to remove our print statements because they are incredibly useful for debugging and tracking the agent's thought process in the server logs.
-Instead, we can simply wrap the run_blueprint call in our .rst tutorials with Python's built-in contextlib.redirect_stdout. This intercepts all the print statements and throws them into a temporary memory buffer so doctest doesn't see them, allowing the test to smoothly proceed to the assertion!
+1. **Frontend User Role-Play**: Start a session via ``session = start_trial_session(blueprint="...")`` (injected by root ``conftest.py`` from ``metacognition.trial_review``). Submit natural user questions via ``turn = session.ask("...")``—do **not** name internal tools like ``python_sandbox`` in the user prompt when the selected blueprint already provides computational scaffolding.
+2. **Hidden Plumbing**: ``start_trial_session`` automatically grants ``Trusted Operators`` clearance (required by ``metacognition/governance.py`` for ``CODE_EXECUTION`` tools), pins ``state_tree["_workspace_dir"] = "doctests/metacognition"`` so ``run_blueprint`` title updates never redirect workspace files, and redirects noisy console ``print()`` output internally.
+3. **Side-Effect Verification & Concise Reporting**: Inspect ``turn.workspace_files``, ``turn.read_file(...)``, ``turn.sandbox_succeeded``, and ``turn.sandbox_stdout``, then call ``session.write_report("<trial_name>", expected_outcome=..., checks=checks)`` which writes ``<trial_name>_report.rst`` and returns ``'PASSED'``, ``'PARTIAL'``, ``'FAILED'``, or ``'ERROR'``.
 
 Database Fixtures and Seeders
 -----------------------------
-Because ``pytest`` strictly isolates its test database, none of your development blueprints exist by default.
-We initialize canonical blueprints (``ResearchEvaluation``, ``Escalation of Effort``, ``Deep_Reader``, etc.) via ``seed_all()`` inside the ``django_db_setup`` fixture in ``conftest.py``.
+Root ``conftest.py`` initializes ``LocalAIModel`` (``quantization_mode=NF4``) and runs ``seed_all()`` during ``django_db_setup``, and re-seeds canonical blueprints automatically if a prior ``transactional_db`` test flushed the tables.
 
-Report Card Assertions & Independent Review
--------------------------------------------
-Given that small local models might struggle with complex multi-step coding or analytical tasks, our trials remain informative demonstrations rather than brittle capability gates:
-
-* Doctest assertions verify infrastructure soundness (no unhandled exceptions, non-empty trace, valid workspace/DB handling).
-* Each trial supplies an explicit ``expected_outcome`` specification and deterministic ``checks`` list to ``report_doctest_run(...)``.
-* After each live trial, an independent post-trial review runs in a separate ``Conversation``, writing an **Expected vs. Observed Comparison (Independent Review)** section and honest ``Model Task Outcome`` (``PASSED``, ``PARTIAL``, or ``FAILED``) at the bottom of the generated ``*_report.rst``.
-
-Example assertion::
-
-    >>> final_str = result.get("final_response", "")
-    >>> assert "error" not in result and bool(final_str)
-    >>> print(f"- complete attempt: {1 if final_str else 0}/1")
-    - complete attempt: 1/1
+Report Card Assertions & Diagnostic Review
+------------------------------------------
+* Supply explicit deterministic ``checks`` verifying concrete side-effects (files written to disk, ``RC=0`` sandbox stdout, concise grounded final response).
+* When all deterministic checks pass (``Model Task Outcome: PASSED``), ``run_post_trial_comparison`` skips spawning an extra ``doctest_reviewer`` LLM conversation so time and tokens are not wasted reassuring the reader that verified Python output is right. When a trial is ``PARTIAL`` or ``FAILED``, an isolated diagnostic review explains the failure mode.

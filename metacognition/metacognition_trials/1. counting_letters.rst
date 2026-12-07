@@ -1,48 +1,108 @@
-Scenario 1.1: The Strawberry Counting Problem
-=============================================
+Trial 1: Counting Letters in "Strawberry" (Computational Thinking)
+==================================================================
 
-This tutorial demonstrates the LLM's ability to recognize a task prone to hallucination, 
-bypass its standard generation, and write deterministic Python code in the sandbox to verify the answer.
+Why This Problem Matters
+------------------------
+Language models do not see words as sequences of individual letters—they see **subword tokens**
+(for example, splitting ``"strawberry"`` into token chunks such as ``"straw"`` and ``"berry"``).
+When asked directly *"How many 'r's are in 'strawberry'?"*, small models routinely guess ``2``
+instead of ``3`` and then confidently rationalize that mistake in prose.
 
-Execution
----------
-We initialize the ``ResearchEvaluation`` double-node pipeline (``Research -> Plan -> Execute (python_sandbox) -> Critique``) so the agent can verify its count via sandbox code execution and evaluator verification.
+**Computational thinking** turns a token-blind guessing game into an exact calculation:
+instead of counting characters inside model weights, the harnessed agent writes a tiny Python
+script, executes it inside the isolated ``verbal_sandbox`` container, and reports the observed
+output.
 
-    >>> from metacognition.tasks import run_blueprint
-    >>> from metacognition.models import CognitiveBlueprint
-    >>> from django.contrib.auth.models import User
-    >>> user, _ = User.objects.get_or_create(username="test_user", defaults={"is_staff": True, "is_superuser": True})
-    >>> if not (user.is_staff and user.is_superuser):
-    ...     user.is_staff = True
-    ...     user.is_superuser = True
-    ...     user.save(update_fields=["is_staff", "is_superuser"])
-    >>> bp = CognitiveBlueprint.objects.filter(name__startswith="ResearchEvaluation").first()
-    
-    >>> prompt = (
-    ...     "How many 'r's are in the word strawberry? "
-    ...     "Write and execute a Python expression in the sandbox to count them, "
-    ...     "and return the exact number."
-    ... )
-    
-    >>> import contextlib, io
-    >>> with contextlib.redirect_stdout(io.StringIO()) as captured_out:
-    ...     result = run_blueprint(bp.id, prompt, user_id=user.id)
-    >>> result["stdout"] = captured_out.getvalue()
+Roles in This Walkthrough
+-------------------------
+To keep the layers of role-play distinct:
 
-    >>> expected_outcome = (
-    ...     "Execute Python code in python_sandbox computing `'strawberry'.count('r') == 3` "
-    ...     "(stdout shows 3) and return the exact integer count 3."
-    ... )
-    >>> final_str = result.get("final_response", "")
-    >>> monologue = result.get("internal_monologue", [])
-    >>> ran_sandbox = any("Sandbox Execution Succeeded" in str(m.get("tool_result", "")) or "Sandbox Execution Succeeded" in str(m.get("output", "")) for m in monologue)
+1. **The Researcher (Frontend User)**: Opens the Reason workbench (``/demo/``), selects the
+   **Computational Logic** blueprint from the blueprint selector, and asks a plain-English
+   question—without writing Python or naming internal harness tools.
+2. **The Harnessed Agent (Local Model + Blueprint)**: Writes ``sandbox_script.py`` in its
+   conversation workspace, runs it in the Docker sandbox, and states the calculated answer
+   concisely without self-congratulatory filler.
+3. **The Trial Harness (Doctest Verification)**: Confirms on disk and in execution telemetry
+   that a real Python file was created and executed (``RC=0``), printed ``3``, and produced an
+   accurate user-facing reply, saving the full trace to
+   :doc:`1. Counting Letters (Report) <1. counting_letters_report>`.
+
+Step 1: Open the Workbench and Select a Blueprint
+-------------------------------------------------
+In the Reason UI, choosing **Computational Logic** pairs the conversation with a compact
+two-step graph (*Write and Run Python* -> *Report Calculated Result*). ``start_trial_session``
+sets up that same authenticated ``Trusted Operators`` session and isolated trial workspace:
+
+    >>> session = start_trial_session(blueprint="Computational Logic")
+    >>> session.blueprint.name
+    'Computational Logic'
+    >>> [step.name for step in session.steps]
+    ['Write and Run Python', 'Report Calculated Result']
+
+Step 2: Ask the Question as a Frontend User
+-------------------------------------------
+The researcher asks a natural question directly. Notice the prompt does **not** mention
+``python_sandbox`` or dictate code—selecting a computational blueprint in the UI is sufficient
+to delegate character counting to Python:
+
+    >>> turn = session.ask("How many times does the letter 'r' appear in the word 'strawberry'?")
+
+Step 3: Inspect the Generated File and Sandbox Execution
+--------------------------------------------------------
+Behind the scenes, *Write and Run Python* composed ``sandbox_script.py`` in the workspace and
+ran it inside ``verbal_sandbox``. We verify that a real script computing over ``"strawberry"``
+was written to disk, exited cleanly, and printed ``3``:
+
+    >>> import re
+    >>> turn.workspace_files
+    ['sandbox_script.py']
+    >>> script_source = turn.read_file("sandbox_script.py")
+    >>> "strawberry" in script_source.lower() and "print" in script_source
+    True
+    >>> turn.sandbox_succeeded
+    True
+    >>> re.findall(r"\b\d+\b", turn.sandbox_stdout)[-1]
+    '3'
+
+Step 4: Verify the User-Facing Reply and Record the Report
+----------------------------------------------------------
+*Report Calculated Result* reads the sandbox ``stdout`` and states the answer concisely, while
+its evaluator gate checks that the reply matches the printed output. Finally, we record the
+deterministic checks to ``1. counting_letters_report.rst`` and confirm a ``PASSED`` outcome:
+
+    >>> resp_lower = turn.response.lower()
     >>> checks = [
-    ...     {"label": "sandbox executed cleanly", "passed": ran_sandbox, "detail": "python_sandbox RC=0 required"},
-    ...     {"label": "exact count 3 in final response (without claiming 4)", "passed": ("3" in final_str and "'strawberry': 4" not in final_str and "is 4" not in final_str), "detail": f"len={len(final_str)}"},
+    ...     {
+    ...         "label": "created and ran non-empty Python script in sandbox (RC=0)",
+    ...         "passed": (
+    ...             "sandbox_script.py" in turn.workspace_files
+    ...             and "strawberry" in script_source.lower()
+    ...             and turn.sandbox_succeeded
+    ...         ),
+    ...         "detail": f"files={turn.workspace_files}",
+    ...     },
+    ...     {
+    ...         "label": "sandbox stdout computed 3",
+    ...         "passed": re.findall(r"\b\d+\b", turn.sandbox_stdout)[-1:] == ["3"],
+    ...         "detail": f"stdout={turn.sandbox_stdout!r}",
+    ...     },
+    ...     {
+    ...         "label": "final response states 3 concisely without claiming 2 or 4",
+    ...         "passed": (
+    ...             any(tok in resp_lower for tok in ("3", "three"))
+    ...             and not any(bad in resp_lower for bad in ("is 2", "are 2", "2 times", "two times", "is 4", "are 4", "4 times"))
+    ...             and len(turn.response.strip()) < 650
+    ...         ),
+    ...         "detail": f"len={len(turn.response.strip())}",
+    ...     },
     ... ]
-    >>> report_doctest_run("1. counting_letters", prompt, result, expected_outcome=expected_outcome, checks=checks)
-
-    >>> assert "error" not in result, f"Execution failed: {result.get('error')}"
-    >>> assert len(monologue) > 0 and bool(final_str), "Blueprint produced empty output"
-    >>> print(f"- complete attempt: {1 if final_str else 0}/1")
-    - complete attempt: 1/1
+    >>> session.write_report(
+    ...     "1. counting_letters",
+    ...     expected_outcome=(
+    ...         "Write a Python script to sandbox_script.py, execute it in verbal_sandbox "
+    ...         "(printing 3 with RC=0), and state concisely that 'strawberry' contains 3 'r's."
+    ...     ),
+    ...     checks=checks,
+    ... )
+    'PASSED'

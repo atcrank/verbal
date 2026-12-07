@@ -1,0 +1,142 @@
+=============================================================
+Trial 6: GRIPS Knowledge Graph Curation (Zero-Sandbox Tools)
+=============================================================
+
+Why This Pattern Matters
+------------------------
+
+Metacognitive blueprints are not limited to Python computation or open-ended
+chat. In Reason, **GRIPS** (Graph Representation of Intelligent Problem Solving)
+uses dedicated, zero-sandbox blueprints to curate a relational knowledge graph
+stored in PostgreSQL (``ConceptNode`` and ``KnowledgeEdge``).
+
+This walkthrough demonstrates the canonical ``EvaluateConceptNeighbors``
+blueprint. Given two concepts in a domain, Step 1 (*Evaluate Neighbors*)
+decides whether they represent the exact same concept (``MERGE``), distinct but
+related concepts (``EDGE``), or unrelated concepts (``DISTINCT``), and persists
+its decision via the structured ``evaluate_relationship_tool`` domain tool.
+Step 2 (*Verify Evaluation Quality*) audits that the tool succeeded and that
+the recorded justification cites concrete semantic attributes rather than vague
+assertions. Because this workflow uses only structured domain tools and never
+touches ``python_sandbox``, it runs safely even in ``RESTRICTED`` deployments.
+
+Roles in This Walkthrough
+-------------------------
+
+* **Knowledge Domain Fixture** — Seeds a small *Causal Inference* domain with
+  two related ``ConceptNode`` records (*Inverse Probability Weighting* and
+  *Propensity Score Matching*).
+* **Curator Session** — Invokes ``EvaluateConceptNeighbors`` via
+  ``start_trial_session(...)`` to evaluate the pair and persist the resulting
+  ``KnowledgeEdge``.
+* **Trial Harness** — Queries PostgreSQL directly to verify that a real
+  ``KnowledgeEdge`` row was written with a grounded justification and zero
+  sandbox executions, then records the report.
+
+Step 1: Seed Two Related GRIPS Concepts
+---------------------------------------
+
+Create a small domain and two clearly related causal-inference concepts with no
+existing edge between them:
+
+    >>> from django.db.models import Q
+    >>> from grips.models import ConceptNode, Domain, KnowledgeEdge
+    >>> domain, _ = Domain.objects.get_or_create(
+    ...     name="Causal Inference (Trial 6)",
+    ...     defaults={"description": "Statistical methods for estimating causal effects from observational data."},
+    ... )
+    >>> node_a, _ = ConceptNode.objects.update_or_create(
+    ...     slug="trial6-inverse-probability-weighting",
+    ...     defaults={
+    ...         "domain": domain,
+    ...         "title": "Inverse Probability Weighting",
+    ...         "focus_hint": "Reweighting observational units by inverse propensity scores",
+    ...         "narrative_content": (
+    ...             "Inverse Probability Weighting (IPW) estimates causal treatment effects in observational "
+    ...             "studies by weighting each unit by the inverse of its estimated probability of receiving "
+    ...             "the observed treatment (its propensity score), creating a pseudo-population in which "
+    ...             "measured confounders are balanced across treatment groups."
+    ...         ),
+    ...     },
+    ... )
+    >>> node_b, _ = ConceptNode.objects.update_or_create(
+    ...     slug="trial6-propensity-score-matching",
+    ...     defaults={
+    ...         "domain": domain,
+    ...         "title": "Propensity Score Matching",
+    ...         "focus_hint": "Pairing treated and control units with similar propensity scores",
+    ...         "narrative_content": (
+    ...             "Propensity Score Matching (PSM) reduces confounding bias in observational data by "
+    ...             "pairing each treated unit with one or more control units that have similar estimated "
+    ...             "propensity scores, rather than reweighting the full sample."
+    ...         ),
+    ...     },
+    ... )
+    >>> _ = KnowledgeEdge.objects.filter(
+    ...     Q(source=node_a, target=node_b) | Q(source=node_b, target=node_a)
+    ... ).delete()
+
+Step 2: Run ``EvaluateConceptNeighbors`` Live
+---------------------------------------------
+
+Present both concepts (with their database IDs and narratives) to the
+``EvaluateConceptNeighbors`` blueprint:
+
+    >>> session = start_trial_session(blueprint="EvaluateConceptNeighbors")
+    >>> prompt = (
+    ...     f"Evaluate the relationship between these two concepts in the '{domain.name}' domain:\n\n"
+    ...     f"Concept A (ID: {node_a.id}): {node_a.title}\n"
+    ...     f"Narrative: {node_a.narrative_content}\n\n"
+    ...     f"Concept B (ID: {node_b.id}): {node_b.title}\n"
+    ...     f"Narrative: {node_b.narrative_content}\n"
+    ... )
+    >>> turn = session.ask(prompt)
+
+Step 3: Verify the Persisted ``KnowledgeEdge`` & Record Report
+--------------------------------------------------------------
+
+Confirm that ``evaluate_relationship_tool`` persisted a ``KnowledgeEdge`` row
+between ``node_a`` and ``node_b`` in PostgreSQL with a substantive, grounded
+justification, and that no code sandbox was invoked:
+
+    >>> edge = KnowledgeEdge.objects.filter(
+    ...     Q(source=node_a, target=node_b) | Q(source=node_b, target=node_a)
+    ... ).first()
+    >>> edge_created = edge is not None
+    >>> justification = (edge.justification or "").strip() if edge else ""
+    >>> grounded_justification = (
+    ...     len(justification) >= 30
+    ...     and any(term in justification.lower() for term in ("propensity", "confound", "weight", "match", "observational", "causal"))
+    ... )
+    >>> zero_sandbox = turn.sandbox_runs == 0
+    >>> checks = [
+    ...     {
+    ...         "label": "KnowledgeEdge persisted in PostgreSQL between the two ConceptNodes",
+    ...         "passed": edge_created,
+    ...         "detail": f"edge_id={edge.id if edge else None}, type={edge.relationship_type if edge else None}",
+    ...     },
+    ...     {
+    ...         "label": "Recorded justification is substantive and grounded in causal-inference concepts",
+    ...         "passed": grounded_justification,
+    ...         "detail": f"len={len(justification)}, preview={justification[:120]!r}",
+    ...     },
+    ...     {
+    ...         "label": "Zero python_sandbox executions (pure domain-tool curation)",
+    ...         "passed": zero_sandbox,
+    ...         "detail": f"sandbox_runs={turn.sandbox_runs}",
+    ...     },
+    ... ]
+    >>> expected_outcome = (
+    ...     "Evaluate Inverse Probability Weighting and Propensity Score Matching via EvaluateConceptNeighbors, "
+    ...     "persist a KnowledgeEdge in PostgreSQL with a grounded justification, and execute zero sandbox calls."
+    ... )
+    >>> outcome = session.write_report(
+    ...     "6. grips_knowledge_curation",
+    ...     expected_outcome=expected_outcome,
+    ...     checks=checks,
+    ... )
+    >>> assert "error" not in turn.raw_result, f"Execution failed: {turn.raw_result.get('error')}"
+    >>> assert edge_created, "Expected evaluate_relationship_tool to persist a KnowledgeEdge in PostgreSQL."
+    >>> assert grounded_justification, f"Expected substantive grounded justification, got: {justification!r}"
+    >>> assert zero_sandbox, f"Expected zero sandbox runs, got {turn.sandbox_runs}"
+    >>> assert outcome == "PASSED", f"Unexpected trial outcome: {outcome}"

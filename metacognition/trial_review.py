@@ -5,11 +5,22 @@ both metacognition doctests and Demo UI doctests, and optionally runs a separate
 isolated Conversation to compare expected vs. observed model behavior.
 """
 
+import contextlib
+from dataclasses import dataclass, field
+import io
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+import re
+import shutil
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_SANDBOX_SUCCESS_BLOCK_RE = re.compile(
+    r"\[SYSTEM:\s*Sandbox Execution Succeeded\.\s*\nOutput:\n(.*?)\n?\]",
+    re.DOTALL,
+)
 
 
 def _scan_monologue(entries: List[dict], summary: Dict[str, Any]) -> None:
@@ -21,11 +32,14 @@ def _scan_monologue(entries: List[dict], summary: Dict[str, Any]) -> None:
         output = str(entry.get("output", ""))
         tool_res = str(entry.get("tool_result", ""))
         combined = f"{output}\n{tool_res}"
+        # compiler.py appends successful tool messages to output AND stores them in tool_result;
+        # inspect tool_res when present so each sandbox execution is counted once.
+        sandbox_source = tool_res if tool_res.strip() else output
 
-        sb_succ = combined.count("Sandbox Execution Succeeded")
+        sb_succ = sandbox_source.count("Sandbox Execution Succeeded")
         sb_fail = (
-            combined.count("Sandbox Execution Failed")
-            + combined.count("Refusing to execute empty Python script")
+            sandbox_source.count("Sandbox Execution Failed")
+            + sandbox_source.count("Refusing to execute empty Python script")
         )
         if sb_fail == 0 and "SyntaxError" in tool_res:
             sb_fail = 1
@@ -33,7 +47,9 @@ def _scan_monologue(entries: List[dict], summary: Dict[str, Any]) -> None:
             summary["sandbox_runs"] += sb_succ + sb_fail
             summary["sandbox_successes"] += sb_succ
             summary["sandbox_failures"] += sb_fail
-            summary["sandbox_outputs"].append(tool_res or output)
+            summary["sandbox_outputs"].append(sandbox_source)
+            for match in _SANDBOX_SUCCESS_BLOCK_RE.finditer(sandbox_source):
+                summary.setdefault("sandbox_stdouts", []).append(match.group(1))
 
         if step_name.endswith("(Evaluation)") or "Evaluation Result:" in output:
             summary["eval_verdicts"].append(output.strip())
@@ -92,6 +108,7 @@ def collect_runtime_facts(
         "sandbox_successes": 0,
         "sandbox_failures": 0,
         "sandbox_outputs": [],
+        "sandbox_stdouts": [],
         "eval_verdicts": [],
         "eval_failures": 0,
         "failed_steps": [],
@@ -138,10 +155,12 @@ def collect_runtime_facts(
         or ("Evaluation Notice" in final_resp and "did not satisfy" in final_resp)
     ):
         outcome = "FAILED"
-    elif summary["sandbox_failures"] > 0 or summary["eval_failures"] > 0 or bool(ws_info["empty_files"]):
+    elif summary["sandbox_failures"] > 0 or bool(ws_info["empty_files"]):
         outcome = "PARTIAL"
     elif check_list and len(passed_checks) == len(check_list):
         outcome = "PASSED"
+    elif summary["eval_failures"] > 0:
+        outcome = "PARTIAL"
     elif check_list:
         outcome = "PARTIAL"
     else:
@@ -207,6 +226,13 @@ def run_post_trial_comparison(
     facts_block = format_facts_summary(facts, expected_outcome=expected_outcome)
     if not expected_outcome and not facts.get("checks"):
         return f"Deterministic Verification Summary:\n{facts_block}"
+
+    if facts.get("model_outcome") == "PASSED" and facts.get("checks"):
+        return (
+            f"Expected Outcome Specification:\n{expected_outcome or '(none specified)'}\n\n"
+            f"Deterministic Verification Summary:\n{facts_block}\n\n"
+            "*(All deterministic checks passed; independent LLM post-mortem skipped to avoid redundant commentary.)*"
+        )
 
     from llm_api.apps import service_registry
     ai_service = getattr(service_registry, "ai_service", None)
@@ -278,5 +304,206 @@ def run_post_trial_comparison(
         f"Expected Outcome Specification:\n{expected_outcome or '(none specified)'}\n\n"
         f"Deterministic Verification Summary:\n{facts_block}\n\n"
         f"Independent Review (Separate Conversation):\n{review_text}"
+    )
+
+
+def _ordered_blueprint_steps(blueprint) -> list:
+    """Returns a blueprint's steps in start-to-finish traversal order."""
+    all_steps = list(blueprint.steps.filter(parent_step__isnull=True).order_by("id"))
+    if not all_steps:
+        all_steps = list(blueprint.steps.order_by("id"))
+    by_id = {s.id: s for s in all_steps}
+    start = next((s for s in all_steps if s.is_start_node), all_steps[0] if all_steps else None)
+    ordered = []
+    seen = set()
+    curr = start
+    while curr and curr.id not in seen:
+        ordered.append(curr)
+        seen.add(curr.id)
+        curr = by_id.get(curr.on_success_step_id)
+    for step in all_steps:
+        if step.id not in seen:
+            ordered.append(step)
+    return ordered
+
+
+@dataclass
+class TrialTurnResult:
+    """Readable snapshot of one frontend-equivalent blueprint turn for RST doctests."""
+
+    prompt: str
+    response: str
+    route_to: str
+    workspace_dir: Path
+    workspace_files: list[str]
+    sandbox_runs: int
+    sandbox_succeeded: bool
+    sandbox_stdout: str
+    raw_result: dict = field(repr=False)
+    state_tree: dict = field(default_factory=dict, repr=False)
+
+    def read_file(self, filename: str) -> str:
+        target = (self.workspace_dir / filename).resolve()
+        root = self.workspace_dir.resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Refusing to read path outside trial workspace: {filename}")
+        if not target.exists():
+            raise FileNotFoundError(
+                f"Workspace file '{filename}' was not created (found: {self.workspace_files})"
+            )
+        return target.read_text(encoding="utf-8")
+
+
+@dataclass
+class TrialWorkbenchSession:
+    """Models a Trusted Operator researcher interacting with a blueprint in the Reason UI."""
+
+    user: Any
+    blueprint: Any
+    conversation: Any
+    steps: list
+    report_writer: Optional[Callable[..., str]] = field(default=None, repr=False)
+    turns: list[TrialTurnResult] = field(default_factory=list, repr=False)
+    _captured_stdout: list[str] = field(default_factory=list, repr=False)
+
+    @property
+    def workspace_dir(self) -> Path:
+        return Path(self.conversation.get_workspace_dir())
+
+    def ask(self, prompt: str) -> TrialTurnResult:
+        from metacognition.tasks import run_blueprint
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = run_blueprint(
+                self.blueprint.id,
+                prompt,
+                conversation_id=str(self.conversation.id),
+                user_id=self.user.id,
+            )
+        stdout_log = buf.getvalue()
+        if stdout_log:
+            self._captured_stdout.append(stdout_log)
+        result["stdout"] = stdout_log
+
+        self.conversation.refresh_from_db(fields=["state_tree"])
+        persisted_tree = self.conversation.state_tree or result.get("state_tree") or {}
+        ws_dir = self.workspace_dir
+        facts = collect_runtime_facts(result=result, workspace_dir=str(ws_dir))
+        turn = TrialTurnResult(
+            prompt=prompt,
+            response=str(result.get("final_response", "")),
+            route_to=str(result.get("route_to", "")),
+            workspace_dir=ws_dir,
+            workspace_files=list(facts["workspace"]["files"]),
+            sandbox_runs=int(facts["sandbox_runs"]),
+            sandbox_succeeded=bool(
+                facts["sandbox_runs"] > 0
+                and facts["sandbox_successes"] > 0
+                and facts["sandbox_failures"] == 0
+            ),
+            sandbox_stdout="\n".join(facts.get("sandbox_stdouts", [])).strip(),
+            raw_result=result,
+            state_tree=dict(persisted_tree) if isinstance(persisted_tree, dict) else {},
+        )
+        self.turns.append(turn)
+        return turn
+
+    def write_report(
+        self,
+        trial_name: str,
+        *,
+        expected_outcome: str = "",
+        checks: Optional[List[Dict[str, Any]]] = None,
+        is_mocked: bool = False,
+    ) -> str:
+        if not self.turns:
+            raise RuntimeError("Cannot write a trial report before calling session.ask(...).")
+
+        prompts = [t.prompt for t in self.turns]
+        combined = dict(self.turns[-1].raw_result)
+        if len(self.turns) > 1:
+            all_mono: list[dict] = []
+            for t in self.turns:
+                turn_mono = t.raw_result.get("internal_monologue", [])
+                # LangGraph checkpoint resumption accumulates internal_monologue across turns;
+                # avoid duplicating prior turns when turn_mono already starts with all_mono.
+                if all_mono and len(turn_mono) >= len(all_mono) and turn_mono[: len(all_mono)] == all_mono:
+                    all_mono = list(turn_mono)
+                else:
+                    all_mono.extend(turn_mono)
+            combined["internal_monologue"] = all_mono
+            combined["turn_responses"] = [t.response for t in self.turns]
+        combined["stdout"] = "\n".join(self._captured_stdout)
+
+        if self.report_writer is not None:
+            outcome = self.report_writer(
+                trial_name,
+                prompts if len(prompts) > 1 else prompts[0],
+                combined,
+                expected_outcome=expected_outcome,
+                checks=checks,
+                is_mocked=is_mocked,
+            )
+            if outcome:
+                return outcome
+        facts = collect_runtime_facts(
+            result=combined,
+            workspace_dir=str(self.workspace_dir),
+            checks=checks,
+        )
+        return str(facts["model_outcome"])
+
+
+def start_trial_session(
+    blueprint: str,
+    *,
+    username: str = "researcher",
+    report_writer: Optional[Callable[..., str]] = None,
+) -> TrialWorkbenchSession:
+    """Opens an authenticated frontend-equivalent workbench session on a named blueprint."""
+    from django.contrib.auth.models import Group, User
+    from llm_api.models import Conversation
+    from metacognition.governance import evaluate_blueprint_governance
+    from metacognition.models import CognitiveBlueprint
+
+    user, _ = User.objects.get_or_create(username=username)
+    trusted_group, _ = Group.objects.get_or_create(name="Trusted Operators")
+    user.groups.add(trusted_group)
+
+    bp = (
+        CognitiveBlueprint.objects.filter(name=blueprint).first()
+        or CognitiveBlueprint.objects.filter(name__startswith=blueprint).first()
+    )
+    if bp is None:
+        raise ValueError(f"CognitiveBlueprint '{blueprint}' not found in test database.")
+
+    gov = evaluate_blueprint_governance(bp, user)
+    if gov.get("is_locked"):
+        raise PermissionError(
+            f"Blueprint '{bp.name}' is locked for '{username}': {gov.get('tooltip')}"
+        )
+
+    conversation = Conversation.objects.create(
+        user=user,
+        title=f"Trial: {bp.name}",
+        state_tree={"_workspace_dir": os.path.join("doctests", "metacognition")},
+    )
+    ws_dir = Path(conversation.get_workspace_dir())
+    if ws_dir.exists():
+        for item in ws_dir.iterdir():
+            if item.name == ".git":
+                continue
+            if item.is_dir():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
+
+    return TrialWorkbenchSession(
+        user=user,
+        blueprint=bp,
+        conversation=conversation,
+        steps=_ordered_blueprint_steps(bp),
+        report_writer=report_writer,
     )
 

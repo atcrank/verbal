@@ -16,9 +16,9 @@ These files contain the actual user prompts, retrieved context, and the expected
 * :doc:`1. Counting Letters <metacognition_trials/1. counting_letters>`
 * :doc:`2. Design Compute <metacognition_trials/2. design_compute>`
 * :doc:`3. Grill Me Loop <metacognition_trials/3. grill_me_loop>`
-* :doc:`4. Modelling Simulation <metacognition_trials/4. modelling_simulation>`
-* :doc:`5. Computational Logic <metacognition_trials/5. computational_logic>`
-* :doc:`6. Large Output <metacognition_trials/6. large_output>`
+* :doc:`4. Strategic Plan <metacognition_trials/4. strategic_plan>`
+* :doc:`5. Governance and Lockdown <metacognition_trials/5. governance_and_lockdown>`
+* :doc:`6. GRIPS Knowledge Curation <metacognition_trials/6. grips_knowledge_curation>`
 * :doc:`7. Iterative Planning <metacognition_trials/7. iterative_planning>`
 * :doc:`8. Proactive Nightmanager <metacognition_trials/8. proactive_nightmanager>`
 * :doc:`9. Deep RAG Retrieval <metacognition_trials/9. deep_rag_retrieval>`
@@ -34,9 +34,9 @@ These generated reports capture the complete cognitive loop of the agent attempt
 * :doc:`1. Counting Letters (Report) <metacognition_trials/1. counting_letters_report>`
 * :doc:`2. Design Compute (Report) <metacognition_trials/2. design_compute_report>`
 * :doc:`3. Grill Me Loop (Report) <metacognition_trials/3. grill_me_loop_report>`
-* :doc:`4. Modelling Simulation (Report) <metacognition_trials/4. modelling_simulation_report>`
-* :doc:`5. Computational Logic (Report) <metacognition_trials/5. computational_logic_report>`
-* :doc:`6. Large Output (Report) <metacognition_trials/6. large_output_report>`
+* :doc:`4. Strategic Plan (Report) <metacognition_trials/4. strategic_plan_report>`
+* :doc:`5. Governance and Lockdown (Report) <metacognition_trials/5. governance_and_lockdown_report>`
+* :doc:`6. GRIPS Knowledge Curation (Report) <metacognition_trials/6. grips_knowledge_curation_report>`
 * :doc:`7. Iterative Planning (Report) <metacognition_trials/7. iterative_planning_report>`
 * :doc:`8. Proactive Nightmanager (Report) <metacognition_trials/8. proactive_nightmanager_report>` 
 * :doc:`9. Deep RAG Retrieval (Report) <metacognition_trials/9. deep_rag_retrieval_report>`

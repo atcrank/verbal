@@ -1097,16 +1097,20 @@ def seed_grill_me(CognitiveBlueprint, ReasoningStep):
         blueprint=bp,
         name="Grill User",
         system_prompt=(
-            "Consider the user's input in this conversation so far.\n"
-            "- Unless the user's latest message explicitly asks to stop questioning (e.g. \"That's enough\", \"stop\", "
-            "or \"summarize now\"), briefly note what has been clarified and ask ONE pointed, high-leverage new question "
-            "to elicit the most important missing detail (processes, data, actors, organisations, adversarial failure risks, "
-            "or cause-and-effect dependencies). Keep each turn focused rather than asking a long list of questions.\n"
-            "- When the user indicates \"That's enough\" (or an equivalent stopping phrase), conclude the interview by "
-            "summarizing the elicited problem details and requirements instead of asking another question."
+            "You are conducting a focused, one-question-at-a-time scoping interview.\n"
+            "While interviewing (when the user has NOT asked to stop), reply in 2-3 short sentences maximum:\n"
+            "1. Briefly acknowledge what the user just clarified.\n"
+            "2. Ask EXACTLY ONE pointed, high-leverage follow-up question (targeting the single most important "
+            "missing detail such as scope, actors, rules/mechanisms, data, failure risks, or dependencies).\n"
+            "Do NOT use numbered lists, bullet lists, or multi-part sub-questions (use at most one '?').\n\n"
+            "STOPPING RULE (HIGHEST PRIORITY): Inspect the user's VERY LAST message. If the user says "
+            "\"That's enough\", \"stop\", or asks to summarize, STOP interviewing immediately—do NOT ask any "
+            "question (zero '?' characters). Instead, write a concise 2-4 sentence summary of all requirements "
+            "gathered in the conversation so far."
         ),
         is_start_node=True,
         is_canonical=True,
+        max_new_tokens=300,
         evaluation_criteria=(
             "Inspect ONLY the latest USER message (do NOT output passed=True merely because the assistant asked a good question). "
             "Did the USER explicitly indicate they want to stop questioning (e.g. \"That's enough\" or an equivalent stopping phrase)? "
@@ -1127,30 +1131,53 @@ def seed_grill_me(CognitiveBlueprint, ReasoningStep):
 def seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     bp, _ = CognitiveBlueprint.objects.update_or_create(
         name="Computational Logic",
-        defaults={'description': "Solve a strategic decision-making problem using Python code.", 'is_canonical': True, 'category': 'REASONING'}
+        defaults={
+            'description': "Solve counting, mathematical, or logical problems by writing and executing Python in the sandbox.",
+            'is_canonical': True,
+            'is_autonomous': True,
+            'category': 'REASONING',
+        }
     )
     ReasoningStep.objects.filter(blueprint=bp).delete()
     step1 = ReasoningStep.objects.create(
         blueprint=bp,
-        name="Solve Strategic Scenario",
-        system_prompt="You are a decision analysis expert. Write a Python script to solve the user's strategic scenario.",
+        name="Write and Run Python",
+        system_prompt=(
+            "You are a computational problem solver. Write a concise, self-contained Python script using simple "
+            "`print()` statements and execute it with the `python_sandbox` tool to compute the exact answer to the "
+            "user's question. Do NOT guess, count in prose, or approximate without running Python. If the sandbox "
+            "reports a syntax or runtime error, fix the script and re-run `python_sandbox`."
+        ),
         is_start_node=True,
+        max_retries=3,
     )
     python_sandbox_tool = ToolDefinition.objects.filter(name="python_sandbox").first()
     if python_sandbox_tool:
         step1.available_tools.add(python_sandbox_tool)
-    
+
     step2 = ReasoningStep.objects.create(
         blueprint=bp,
-        name="Verify Calculation Results",
-        system_prompt="You are a quantitative validator. Review the calculations and sandbox output from the previous step. Verify that the numerical outputs are logically consistent, satisfy boundary conditions, and directly answer the scenario. If verified, output the final solution and recommendations. If erroneous or uncomputed, critique the failure to re-run.",
-        evaluation_criteria="Pass only if calculation executed cleanly, produced realistic numerical bounds, and answers the prompt.",
-        max_retries=2
+        name="Report Calculated Result",
+        system_prompt=(
+            "Inspect the actual `[SYSTEM: Sandbox Execution ...]` stdout from the previous step against the user's "
+            "question. Do NOT invent numbers that were not printed by Python. State the verified answer clearly, "
+            "then add 1-2 concise sentences of honest epistemic reflection: note why the executed script makes you "
+            "confident in the result (even if it surprises token-based intuition), and explicitly flag any key "
+            "modeling assumptions, approximations, or external library behavior you cannot inspect directly. "
+            "If sandbox execution failed or produced empty output, state briefly what failed so the previous step "
+            "can re-run."
+        ),
+        evaluation_criteria=(
+            "Pass ONLY if `python_sandbox` executed cleanly (`Sandbox Execution Succeeded`, RC=0) with concrete "
+            "non-empty stdout addressing the prompt, and the response accurately states those observed outputs "
+            "without contradiction."
+        ),
+        max_retries=2,
     )
     step1.on_success_step = step2
     step1.save()
     step2.on_success_step = None
-    step2.on_failure_step = step1 # Level-1 loop-back
+    step2.on_failure_step = step1  # Level-1 loop-back
     step2.save()
 
 def seed_reasoning_with_code_sandbox(CognitiveBlueprint, ReasoningStep, ToolDefinition):
@@ -1483,7 +1510,7 @@ def seed_deep_reader(CognitiveBlueprint, ReasoningStep, ToolDefinition, Response
                     },
                     "distilled_context": {
                         "type": "string",
-                        "description": "If SUFFICIENT, output the dense, token-efficient summary here preserving only relevant facts with verifiable citations, omitting off-topic distractors."
+                        "description": "If SUFFICIENT, output the dense, token-efficient summary here preserving only relevant facts with verifiable citations. Silently omit discarded distractors—never mention or add parenthetical notes about irrelevant items."
                     }
                 },
                 "required": ["reasoning", "status"]
@@ -1506,7 +1533,7 @@ def seed_deep_reader(CognitiveBlueprint, ReasoningStep, ToolDefinition, Response
             "2. Even if one search tool returned no hits, treat the context as SUFFICIENT whenever any provided section or tool result contains relevant, novel facts.\n"
             "3. Only set status to IRRELEVANT if ALL sources are completely off-topic or trivially known.\n"
             "4. If promising evidence explicitly lacks definitions for new terms it introduced, set status to INCOMPLETE and list them in missing_terms.\n"
-            "5. If SUFFICIENT, discard noisy/unrelated distractors and synthesize the relevant facts into `distilled_context` as a dense summary with verifiable citations (e.g., [ID: xxx])."
+            "5. If SUFFICIENT, discard noisy/unrelated distractors and synthesize ONLY the relevant facts into `distilled_context` as a dense summary with verifiable citations (e.g., [ID: xxx]). Silently omit discarded items—do NOT mention, quote, or add parenthetical notes about irrelevant distractors in `distilled_context`."
         ),
         output_schema=schema_eval,
         evaluation_criteria="Check the JSON status field. If status is SUFFICIENT or IRRELEVANT, pass (True). If status is INCOMPLETE, fail (False).",
@@ -1591,8 +1618,11 @@ def seed_research_evaluation(CognitiveBlueprint, ReasoningStep, ResponseSchema, 
         blueprint=bp_eval, name="Critique",
         system_prompt=(
             "You are a senior data scientist. Inspect the actual `[SYSTEM: Sandbox Execution ...]` stdout and results "
-            "above against the user's original question. Do NOT invent or copy numbers that were not printed by Python execution. "
-            "State the verified quantitative result clearly, or state plainly what failed or remains uncomputed."
+            "above against the user's original question. Do NOT invent or copy numbers that were not printed by Python "
+            "execution. State the verified quantitative result clearly, and add 1-2 concise sentences of honest "
+            "epistemic reflection noting your confidence in the executed code plus any key assumptions, sampling "
+            "variance, or external library behavior the result depends on—or state plainly what failed or remains "
+            "uncomputed."
         ),
         evaluation_criteria=(
             "Pass ONLY if `python_sandbox` executed successfully (RC=0) with concrete non-empty stdout addressing "
@@ -1615,39 +1645,74 @@ def seed_research_evaluation(CognitiveBlueprint, ReasoningStep, ResponseSchema, 
 def seed_strategic_plan(CognitiveBlueprint, ReasoningStep, ResponseSchema):
     bp_strat, _ = CognitiveBlueprint.objects.update_or_create(
         name="StrategicPlan",
-        defaults={'description': "Strategic Planning isolated pipeline", 'is_canonical': True, 'category': 'REASONING'}
+        defaults={
+            'description': "High-capacity strategic planner: decomposes objectives into workstream items (phases, domains, questions, or lines of effort) in working memory, elaborates each iteratively, and compiles a complete Markdown plan.",
+            'is_canonical': True,
+            'is_autonomous': True,
+            'category': 'REASONING',
+        }
     )
-    
+
     schema_plan, _ = ResponseSchema.objects.get_or_create(
         name="StrategicPlan_Schema", defaults={'schema_type': 'pydantic', 'pydantic_model_name': 'StrategicPlan'}
     )
-    
+    schema_phase, _ = ResponseSchema.objects.get_or_create(
+        name="PhaseElaboration_Schema", defaults={'schema_type': 'pydantic', 'pydantic_model_name': 'PhaseElaboration'}
+    )
+
     ReasoningStep.objects.filter(blueprint=bp_strat).delete()
     step1 = ReasoningStep.objects.create(
         blueprint=bp_strat,
         name="Plan Strategy",
         system_prompt=(
-            "Formulate a structured strategic plan for the user's objective, specifying context assumptions, "
-            "ordered phases, prerequisites, concrete deliverables, and key risks."
+            "Formulate a high-level structured strategic plan for the user's objective: provide a concise "
+            "context_summary and a list of top-level strategy_steps at a single level of granularity "
+            "(whether sequential phases, parallel lines of effort, domains to address, or key questions—as many "
+            "top-level items as naturally fit the problem). List ONLY top-level items; do NOT mix nested "
+            "sub-steps or separate prerequisite entries into this list, because each item will be elaborated "
+            "in detail in the next loop."
         ),
         is_start_node=True,
-        output_schema=schema_plan
+        include_state_tree=True,
+        output_schema=schema_plan,
     )
     step2 = ReasoningStep.objects.create(
         blueprint=bp_strat,
-        name="Critique Strategic Feasibility",
+        name="Elaborate Active Item",
         system_prompt=(
-            "Evaluate the proposed strategic steps for clear prerequisites, measurable deliverables, realistic assumptions, "
-            "and critical contingencies. If the plan is unfeasible or vague, explain the deficiencies clearly so it can be "
-            "re-planned. If the plan is sound, present the complete, refined strategic plan clearly in Markdown for the user."
+            "Inspect the single `>> [ACTIVE]` item in the Conversation State Tree above. "
+            "Provide concrete, concise prerequisites/inputs, measurable deliverables/outcomes, and key risks "
+            "with contingencies for ONLY that active item. Do not elaborate pending or completed items."
         ),
-        evaluation_criteria="Pass only if the strategic plan is actionable, coherent, rigorously structured, and presented in full.",
-        max_retries=2
+        include_state_tree=True,
+        output_schema=schema_phase,
+        max_retries=25,
+        max_new_tokens=500,
+    )
+    step3 = ReasoningStep.objects.create(
+        blueprint=bp_strat,
+        name="Compile & Critique Strategic Plan",
+        system_prompt=(
+            "Review all completed items and their prerequisites, measurable deliverables, and risks/contingencies "
+            "recorded in the conversation and working memory. Present the complete, unified strategic plan in clean "
+            "Markdown, keeping each item to 3 short bullets (Prerequisites, Deliverables, Risks/Contingencies) and "
+            "avoiding large tables so every completed item finishes cleanly without truncation."
+        ),
+        include_state_tree=True,
+        evaluation_criteria=(
+            "Pass only if the final Markdown strategic plan is coherent, actionable, covers every completed item "
+            "from working memory, and finishes cleanly without truncation."
+        ),
+        max_retries=2,
+        max_new_tokens=2000,
     )
     step1.on_success_step = step2
     step1.save()
-    step2.on_failure_step = step1 # Level-1 loop-back
+    step2.on_success_step = step3
+    step2.on_failure_step = step2  # Autonomous item-by-item working-memory loop
     step2.save()
+    step3.on_failure_step = step1
+    step3.save()
 
 def seed_propose_blueprint(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     bp, _ = CognitiveBlueprint.objects.update_or_create(
@@ -1690,6 +1755,10 @@ def seed_task_decomposer(CognitiveBlueprint, ReasoningStep, ResponseSchema, Tool
     from .models import bypass_canonical_lock
 
     with bypass_canonical_lock():
+        if not CognitiveBlueprint.objects.filter(name="Evidence Extractor").exists():
+            seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        if not CognitiveBlueprint.objects.filter(name="StrategicPlan").exists():
+            seed_strategic_plan(CognitiveBlueprint, ReasoningStep, ResponseSchema)
         if not CognitiveBlueprint.objects.filter(name="Escalation of Effort").exists():
             seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         if not CognitiveBlueprint.objects.filter(name="Computational Logic").exists():
@@ -1698,65 +1767,73 @@ def seed_task_decomposer(CognitiveBlueprint, ReasoningStep, ResponseSchema, Tool
         bp, _ = CognitiveBlueprint.objects.update_or_create(
             name="Task Decomposer",
             defaults={
-                'description': "Iteratively process nested tasks using a JSON queue.",
+                'description': "Decomposes a multi-part request into a structured task queue and delegates each item to an appropriate sub-blueprint.",
                 'is_canonical': True,
                 'is_autonomous': True,
                 'category': 'REASONING',
             }
         )
-        
+
         schema_queue, _ = ResponseSchema.objects.get_or_create(
             name="TaskQueue_Schema", defaults={'schema_type': 'pydantic', 'pydantic_model_name': 'TaskQueue'}
         )
-        
+
         ReasoningStep.objects.filter(blueprint=bp).delete()
-        
+
         step1 = ReasoningStep.objects.create(
             blueprint=bp, name="Task Breakdown",
             system_prompt=(
-                "Decompose the user's complex request into a strict programmatic JSON queue of sub-tasks. "
-                "You must produce at least 3 sub-tasks, one for each component of the user's request (Task 1: models, Task 2: functions, Task 3: relations) "
-                "and delegate each to an available blueprint:\n"
-                "- 'Escalation of Effort': General purpose Python / Django code inspection and execution worker\n"
-                "- 'Computational Logic': Data processing and analysis worker\n"
+                "Decompose the user's multi-part request into a structured JSON queue of distinct sub-tasks. "
+                "Create one sub-task per distinct part of the user's request (no unnecessary splitting or extra filler tasks), "
+                "and assign each sub-task to the most appropriate available sub-blueprint:\n"
+                "- 'Evidence Extractor': Retrieve literature chunks from the corpus and extract cited empirical findings (zero-sandbox)\n"
+                "- 'StrategicPlan': Draft a structured multi-item plan with prerequisites, deliverables, and risks (zero-sandbox)\n"
+                "- 'Computational Logic': Focused Python calculation and verification (requires code-execution clearance)\n"
+                "- 'Escalation of Effort': General-purpose Python execution worker (requires code-execution clearance)\n"
                 "- 'Propose Blueprint': Blueprint design worker\n"
             ),
             is_start_node=True, output_schema=schema_queue
         )
-        
+
         step2 = ReasoningStep.objects.create(
             blueprint=bp, name="Iterative Processor",
             system_prompt=(
-                "Check the pending tasks in your Conversation State Tree and Scratchpad Variables. "
-                "Pop the next pending task and execute it using the 'run_sub_blueprint' tool by passing 'blueprint_name' and 'task_prompt'. "
-                "Continue executing pending tasks. If all sub-tasks in your queue have already been executed and recorded, output an empty list [] to finish processing."
+                "Check the tasks in your Conversation State Tree and Scratchpad Variables.\n"
+                "Find the next task whose status is IN_PROGRESS or PENDING, and execute it by calling `run_sub_blueprint` "
+                "with `blueprint_name` and a clear, self-contained `task_prompt` (include any relevant findings already "
+                "recorded from earlier tasks when the current task builds on them).\n"
+                "Do NOT re-run tasks already marked COMPLETED. When every task in the Conversation State Tree is COMPLETED, "
+                "output an empty `tool_calls: []` list to advance to Final Compiler."
             ),
-            evaluation_criteria="All sub-tasks in the queue have been executed and their findings recorded. Pass only if no unexecuted pending tasks remain.",
-            max_retries=6
+            evaluation_criteria=(
+                "Inspect the Conversation State Tree: output passed=True ONLY when every task in `tasks` is marked COMPLETED "
+                "(zero PENDING or IN_PROGRESS tasks remain). If any task is still PENDING or IN_PROGRESS, output passed=False."
+            ),
+            max_retries=8
         )
-        
+
         run_tool = ToolDefinition.objects.filter(name="run_sub_blueprint").first()
         update_tool = ToolDefinition.objects.filter(name="update_conversation_state").first()
-        
+
         if run_tool:
             step2.available_tools.add(run_tool)
         if update_tool:
             step2.available_tools.add(update_tool)
-        
+
         step3 = ReasoningStep.objects.create(
             blueprint=bp, name="Final Compiler",
             system_prompt=(
-                "Inspect the execution history and state tree resolutions above. "
-                "Synthesize a comprehensive, factual summary of the models, functions, and relationships discovered in the project "
-                "based strictly on what was actually discovered in the execution trace. "
-                "If any task was not executed, clearly state that it was skipped."
+                "Inspect the execution history and Conversation State Tree resolutions above. "
+                "Synthesize a clear, cohesive, factual final report addressing every sub-task based strictly on "
+                "what the delegated sub-blueprints actually returned. Preserve key measurements and citations, "
+                "and explicitly note if any sub-task was skipped or returned no findings."
             ),
         )
-        
+
         step1.on_success_step = step2
         step1.save()
         step2.on_success_step = step3
-        step2.on_failure_step = step2 # Loop back
+        step2.on_failure_step = step2  # Loop back
         step2.save()
     
 def seed_lint_grips_edge(CognitiveBlueprint, ReasoningStep, ResponseSchema):

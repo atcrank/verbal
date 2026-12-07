@@ -167,6 +167,114 @@ class StrategicPlan(BaseModel):
     context_summary: str = Field(description="Briefly summarize the current state and known constraints.")
     strategy_steps: List[str] = Field(min_length=1, description="A list of logical steps outlining how to solve the problem.")
 
+
+def handle_strategic_plan(state: dict, llm_output: StrategicPlan) -> dict:
+    """Loads StrategicPlan.strategy_steps into Conversation.state_tree['tasks'] for iterative elaboration."""
+    st = dict(state.get("state_tree") or {})
+    tasks: dict[str, dict] = {}
+    for idx, step_title in enumerate(llm_output.strategy_steps or [], start=1):
+        tid = f"item_{idx}"
+        tasks[tid] = {
+            "title": str(step_title).strip() or f"Item {idx}",
+            "status": "IN_PROGRESS" if idx == 1 else "PENDING",
+        }
+    st["tasks"] = tasks
+    st["active_task"] = "item_1" if tasks else None
+    summary_str = str(getattr(llm_output, "context_summary", "") or "").strip()
+    if summary_str:
+        facts = list(st.get("established_facts") or [])
+        if summary_str not in facts:
+            facts.append(summary_str)
+        st["established_facts"] = facts
+    state["state_tree"] = st
+    state["working_prompt"] = (
+        state.get("working_prompt", "")
+        + f"\n\n[SYSTEM: Loaded {len(tasks)} workstream item(s) into working memory. Active item: item_1.]\n"
+    )
+    return state
+
+
+class PhaseElaboration(BaseModel):
+    """Structured elaboration of the single currently active item/workstream in Conversation.state_tree."""
+
+    prerequisites: str = Field(description="Concrete prerequisites, inputs, or assumptions for the active item.")
+    deliverables: str = Field(description="Measurable deliverables, answers, or outcomes for the active item.")
+    risks_and_contingencies: str = Field(description="Key risks, trade-offs, and contingencies for the active item.")
+
+
+def handle_phase_elaboration(state: dict, llm_output: PhaseElaboration) -> dict:
+    """Records the active item's elaboration into state_tree and advances active_task to the next pending item."""
+    st = dict(state.get("state_tree") or {})
+    tasks = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in (st.get("tasks") or {}).items()
+    }
+    active_tid = st.get("active_task")
+    if not active_tid or active_tid not in tasks:
+        active_tid = next(
+            (
+                tid
+                for tid, info in tasks.items()
+                if isinstance(info, dict) and str(info.get("status", "")).upper() in ("IN_PROGRESS", "PENDING")
+            ),
+            None,
+        )
+
+    completed_title = active_tid or "item"
+    if active_tid and isinstance(tasks.get(active_tid), dict):
+        completed_title = str(tasks[active_tid].get("title") or active_tid)
+        tasks[active_tid]["status"] = "COMPLETED"
+        tasks[active_tid]["resolution"] = (
+            f"Prereqs: {llm_output.prerequisites.strip()} | "
+            f"Deliverables: {llm_output.deliverables.strip()} | "
+            f"Risks: {llm_output.risks_and_contingencies.strip()}"
+        )
+
+        scratch = state.setdefault("scratch", {})
+        elaborated = list(scratch.get("elaborated_items") or [])
+        elaborated.append({
+            "item_id": active_tid,
+            "title": completed_title,
+            "prerequisites": llm_output.prerequisites.strip(),
+            "deliverables": llm_output.deliverables.strip(),
+            "risks_and_contingencies": llm_output.risks_and_contingencies.strip(),
+        })
+        scratch["elaborated_items"] = elaborated
+
+    next_pending = next(
+        (
+            tid
+            for tid, info in tasks.items()
+            if isinstance(info, dict) and str(info.get("status", "")).upper() == "PENDING"
+        ),
+        None,
+    )
+    if next_pending and isinstance(tasks.get(next_pending), dict):
+        tasks[next_pending]["status"] = "IN_PROGRESS"
+    st["tasks"] = tasks
+    st["active_task"] = next_pending
+    state["state_tree"] = st
+
+    remaining = sum(
+        1
+        for info in tasks.values()
+        if isinstance(info, dict) and str(info.get("status", "")).upper() != "COMPLETED"
+    )
+    if next_pending and isinstance(tasks.get(next_pending), dict):
+        next_title = str(tasks[next_pending].get("title") or next_pending)
+        transition_note = (
+            f"\n\n[SYSTEM: Completed '{completed_title}'. Remaining unfinished items: {remaining}. "
+            f"Next active item is '{next_title}' — elaborate ONLY '{next_title}' with item-specific "
+            f"prerequisites, deliverables, and risks without repeating prior items.]\n"
+        )
+    else:
+        transition_note = (
+            f"\n\n[SYSTEM: Completed '{completed_title}'. All {len(tasks)} items in state_tree are now COMPLETED.]\n"
+        )
+    state["working_prompt"] = state.get("working_prompt", "") + transition_note
+    state["route_to"] = "SELF" if remaining > 0 else "SUCCESS"
+    return state
+
 # ==========================================
 # SKILL: SCIENTIFIC CRITIQUE (THE OUTER LOOP)
 # ==========================================
@@ -755,16 +863,16 @@ def handle_blueprint_proposal(state: dict, llm_output: CognitiveBlueprintProposa
 
 
 class TaskItem(BaseModel):
-    task_id: str = Field(default="", description="Unique identifier for the task, e.g. 'models_list'.")
+    task_id: str = Field(default="", description="Unique short snake_case identifier for the task, e.g. 'extract_thermal_evidence'.")
     title: str = Field(default="", description="Short title of the task.")
-    goal: str = Field(description="The goal of this task item.")
+    goal: str = Field(description="The self-contained goal or prompt for this task item.")
     delegated_blueprint: str = Field(
-        default="Escalation of Effort",
-        description="The blueprint name to delegate this task to, e.g. 'Escalation of Effort' or 'Computational Logic'."
+        default="Evidence Extractor",
+        description="The blueprint name to delegate this task to, e.g. 'Evidence Extractor', 'StrategicPlan', 'Computational Logic', or 'Escalation of Effort'."
     )
 
 class TaskQueue(BaseModel):
-    queue: list[TaskItem] = Field(min_length=3, description="A list of at least 3 task items to process sequentially.")
+    queue: list[TaskItem] = Field(min_length=2, description="A list of task items to process sequentially.")
 
 def handle_task_queue(state: dict, llm_output: TaskQueue) -> dict:
     """Populates state_tree and scratch from TaskQueue decomposition."""
@@ -1129,6 +1237,7 @@ OUTPUT_TYPES = {
     "ResearchEvaluation": ResearchEvaluation,
     "DifficultPromptEvaluation": DifficultPromptEvaluation,
     "StrategicPlan": StrategicPlan,
+    "PhaseElaboration": PhaseElaboration,
     "ExecutionPlan": ExecutionPlan,
     "ResultCritique": ResultCritique,
     "PromptVariant": PromptVariant,
@@ -1145,6 +1254,8 @@ OUTPUT_TYPES = {
 SCHEMA_ACTION_HANDLERS = {
     "ResearchEvaluation": handle_research,
     "DifficultPromptEvaluation": handle_difficult_prompt,
+    "StrategicPlan": handle_strategic_plan,
+    "PhaseElaboration": handle_phase_elaboration,
     "ExecutionPlan": handle_execution_plan,
     "ResultCritique": handle_result_critique,
     "PromptVariant": create_prompt_variant,

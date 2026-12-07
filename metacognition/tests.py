@@ -4293,6 +4293,97 @@ class WS32HarnessHardeningTests(TestCase):
             Conversation.objects.filter(user__username="doctest_reviewer", title__startswith="Post-Trial Review:").exists()
         )
 
+        # When all deterministic checks already PASSED, skip extra LLM call in run_post_trial_comparison
+        class _ExplodingAIService:
+            def generate_response2(self, messages, **kwargs):
+                raise AssertionError("Passing deterministic checks should not waste an LLM review call")
+
+        with tempfile.TemporaryDirectory() as tmpdir2:
+            script_path = os.path.join(tmpdir2, "sandbox_script.py")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write("print('strawberry'.count('r'))\n")
+            sb_msg = "\n\n[SYSTEM: Sandbox Execution Succeeded.\nOutput:\n3\n\n]\n"
+            pass_facts = collect_runtime_facts(
+                result={
+                    "route_to": "SUCCESS",
+                    "final_response": "The letter 'r' appears 3 times in 'strawberry'.",
+                    "internal_monologue": [
+                        {
+                            "step_name": "Write and Run Python",
+                            "output": f"[{{'name': 'python_sandbox'}}]\n{sb_msg}",
+                            "tool_result": sb_msg,
+                        }
+                    ],
+                },
+                workspace_dir=tmpdir2,
+                checks=[{"label": "count 3 verified", "passed": True, "detail": "stdout=3"}],
+            )
+            self.assertEqual(pass_facts["model_outcome"], "PASSED")
+            # Compiler mirrors successful tool output in both output and tool_result; must count once
+            self.assertEqual(pass_facts["sandbox_runs"], 1)
+            self.assertEqual(pass_facts["sandbox_successes"], 1)
+            self.assertEqual([s.strip() for s in pass_facts["sandbox_stdouts"]], ["3"])
+
+        with patch.object(LazyServiceRegistry, "ai_service", new_callable=PropertyMock, return_value=_ExplodingAIService()):
+            pass_review = run_post_trial_comparison(
+                trial_name="1. counting_letters",
+                prompts=["How many 'r's are in strawberry?"],
+                expected_outcome="3",
+                observed_response="There are 3 'r's.",
+                facts=pass_facts,
+                is_mocked=False,
+            )
+        self.assertIn("All deterministic checks passed", pass_review)
+
+        # Verify start_trial_session sets up Trusted Operators clearance and isolated Trial workspace
+        from metacognition.seed import seed_tools, seed_computational_logic
+        from metacognition.models import CognitiveBlueprint, ReasoningStep, ToolDefinition, bypass_canonical_lock
+        from metacognition.trial_review import start_trial_session
+
+        with bypass_canonical_lock():
+            seed_tools(ToolDefinition)
+            seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+
+        captured_reports = []
+        session = start_trial_session(
+            blueprint="Computational Logic",
+            username="trial_researcher",
+            report_writer=lambda name, p, r, **kw: captured_reports.append((name, p, kw)) or "PASSED",
+        )
+        self.assertEqual([s.name for s in session.steps], ["Write and Run Python", "Report Calculated Result"])
+        self.assertTrue(session.user.groups.filter(name="Trusted Operators").exists())
+        self.assertIn(os.path.join("workspaces", "doctests", "metacognition"), str(session.workspace_dir))
+        reloaded_conv = Conversation.objects.get(id=session.conversation.id)
+        self.assertIn(os.path.join("workspaces", "doctests", "metacognition"), reloaded_conv.get_workspace_dir())
+
+        sb_out = "\n\n[SYSTEM: Sandbox Execution Succeeded.\nOutput:\n3\n\n]\n"
+
+        def _fake_run_bp(bp_id, prompt, conversation_id=None, user_id=None):
+            os.makedirs(session.workspace_dir, exist_ok=True)
+            with open(session.workspace_dir / "sandbox_script.py", "w", encoding="utf-8") as sf:
+                sf.write("print('strawberry'.count('r'))\n")
+            print("noisy debug print that should be captured")
+            return {
+                "conversation_id": conversation_id,
+                "route_to": "SUCCESS",
+                "final_response": "The letter 'r' appears 3 times in 'strawberry'.",
+                "internal_monologue": [
+                    {"step_name": "Write and Run Python", "output": f"call\n{sb_out}", "tool_result": sb_out}
+                ],
+            }
+
+        with patch("metacognition.tasks.run_blueprint", side_effect=_fake_run_bp):
+            turn = session.ask("How many times does 'r' appear in 'strawberry'?")
+        self.assertEqual(turn.workspace_files, ["sandbox_script.py"])
+        self.assertTrue(turn.sandbox_succeeded)
+        self.assertEqual(turn.sandbox_stdout, "3")
+        self.assertIn("strawberry", turn.read_file("sandbox_script.py"))
+        self.assertEqual(
+            session.write_report("1. counting_letters", expected_outcome="3", checks=[{"label": "ok", "passed": True}]),
+            "PASSED",
+        )
+        self.assertEqual(len(captured_reports), 1)
+
     @patch("metacognition.compiler.execute_tool")
     @patch("llm_api.ai_service.AIService.generate_outline")
     def test_compiler_empty_tool_turn_private_scratch_and_failed_call_tracking(self, mock_outline, mock_exec):
@@ -4771,8 +4862,83 @@ class WS48SeedBlueprintFamilyAuditTests(TestCase):
 
         # 5. StrategicPlan terminal step must instruct presenting the complete plan, not only a critique
         strat_bp = CognitiveBlueprint.objects.get(name="StrategicPlan")
-        strat_terminal = strat_bp.steps.filter(is_start_node=False).first()
+        self.assertTrue(strat_bp.is_autonomous)
+        strat_terminal = strat_bp.steps.filter(is_start_node=False, on_success_step__isnull=True).first()
+        self.assertIsNotNone(strat_terminal)
         self.assertIn("present", strat_terminal.system_prompt.lower())
+
+        # Verify StrategicPlan + PhaseElaboration schema handlers populate and advance state_tree['tasks']
+        from metacognition.actions import (
+            PhaseElaboration,
+            StrategicPlan,
+            handle_phase_elaboration,
+            handle_strategic_plan,
+        )
+
+        st_state = {"working_prompt": "", "scratch": {}, "state_tree": {"macro_objective": "Pilot"}}
+        st_state = handle_strategic_plan(
+            st_state,
+            StrategicPlan(context_summary="12-week robot pilot", strategy_steps=["Domain A: Telemetry", "Domain B: Safety"]),
+        )
+        self.assertEqual(st_state["state_tree"]["active_task"], "item_1")
+        self.assertEqual(st_state["state_tree"]["tasks"]["item_1"]["status"], "IN_PROGRESS")
+        self.assertEqual(st_state["state_tree"]["tasks"]["item_2"]["status"], "PENDING")
+
+        st_state = handle_phase_elaboration(
+            st_state,
+            PhaseElaboration(prerequisites="P1", deliverables="D1", risks_and_contingencies="R1"),
+        )
+        self.assertEqual(st_state["state_tree"]["tasks"]["item_1"]["status"], "COMPLETED")
+        self.assertEqual(st_state["state_tree"]["active_task"], "item_2")
+        self.assertEqual(st_state["state_tree"]["tasks"]["item_2"]["status"], "IN_PROGRESS")
+        self.assertEqual(st_state["route_to"], "SELF")
+
+        st_state = handle_phase_elaboration(
+            st_state,
+            PhaseElaboration(prerequisites="P2", deliverables="D2", risks_and_contingencies="R2"),
+        )
+        self.assertEqual(st_state["state_tree"]["tasks"]["item_2"]["status"], "COMPLETED")
+        self.assertIsNone(st_state["state_tree"]["active_task"])
+        self.assertEqual(st_state["route_to"], "SUCCESS")
+        self.assertEqual(len(st_state["scratch"]["elaborated_items"]), 2)
+
+        # Verify dynamic model self-awareness directive reflects modality, state_tree, and permitted tools
+        from llm_api.prompt_identity import build_model_self_awareness_directive
+
+        bp_directive = build_model_self_awareness_directive(
+            include_state_tree=True,
+            available_tools=["python_sandbox"],
+            model_name="Gemma4-2B",
+            is_multimodal=True,
+            lockdown_level="CONTROLLED",
+        )
+        self.assertIn("[MODEL SELF-AWARENESS]", bp_directive)
+        self.assertIn("language and vision model (Gemma4-2B)", bp_directive)
+        self.assertIn("state_tree", bp_directive)
+        self.assertIn("python_sandbox", bp_directive)
+        self.assertIn("CONTROLLED", bp_directive)
+
+        restricted_directive = build_model_self_awareness_directive(
+            include_state_tree=True,
+            available_tools=[],
+            model_name="Gemma4-2B",
+            is_multimodal=True,
+            lockdown_level="RESTRICTED",
+        )
+        self.assertIn("RESTRICTED", restricted_directive)
+        self.assertIn("code execution", restricted_directive)
+        self.assertNotIn("python_sandbox", restricted_directive)
+
+        direct_directive = build_model_self_awareness_directive(
+            include_state_tree=False,
+            available_tools=[],
+            model_name="Gemma4-2B",
+            is_multimodal=False,
+            lockdown_level="CONTROLLED",
+        )
+        self.assertIn("small local language model (Gemma4-2B)", direct_directive)
+        self.assertNotIn("state_tree", direct_directive)
+        self.assertIn("direct chat", direct_directive)
 
     def test_eval_node_receives_focal_state_tree_for_queue_evaluators(self):
         from unittest.mock import MagicMock, patch

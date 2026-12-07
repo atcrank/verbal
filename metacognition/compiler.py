@@ -626,9 +626,33 @@ def _make_action_node(step: ReasoningStep, root_mapping: Dict[int, int]):
             except Exception:
                 pass
 
-        # WS17: Inject Governance Context Directive
-        from .governance import get_lockdown_level
+        # WS17 Governance: Filter tools by 3-tier governance policy before building directives
+        from .governance import get_lockdown_level, is_tool_permitted
+        user = state.get("user")
+        if not user and state.get("user_id"):
+            from django.contrib.auth.models import User
+            user = User.objects.filter(id=state.get("user_id")).first()
+
+        all_tools = list(step.available_tools.all())
+        tools = []
+        for t in all_tools:
+            permitted, reason = is_tool_permitted(t, user)
+            if permitted:
+                tools.append(t)
+            else:
+                logger.info(f"Tool '{t.name}' filtered out by governance policy: {reason}")
+
+        # Inject dynamic, capability-accurate model self-awareness directive
         lockdown_level = get_lockdown_level()
+        from llm_api.prompt_identity import build_model_self_awareness_directive
+        self_awareness_block = build_model_self_awareness_directive(
+            include_state_tree=bool(getattr(step, "include_state_tree", True)),
+            available_tools=[t.name for t in tools],
+            lockdown_level=lockdown_level,
+        )
+        system_prompt += f"\n\n{self_awareness_block}"
+
+        # WS17: Inject Governance Context Directive
         gov_directive = f"\n\n[SYSTEM GOVERNANCE DIRECTIVE]\nActive Lockdown Mode: {lockdown_level}."
         if lockdown_level in ("AIR_GAPPED", "RESTRICTED"):
             gov_directive += " Model-written code execution and external network tools are disabled by host policy. Answer requests using deterministic reasoning and available domain tools."
@@ -683,22 +707,6 @@ def _make_action_node(step: ReasoningStep, root_mapping: Dict[int, int]):
             if m_type == "ai":
                 return "assistant"
             return m_type
-            
-        # WS17 Governance: Filter tools by 3-tier governance policy
-        from .governance import is_tool_permitted
-        user = state.get("user")
-        if not user and state.get("user_id"):
-            from django.contrib.auth.models import User
-            user = User.objects.filter(id=state.get("user_id")).first()
-
-        all_tools = list(step.available_tools.all())
-        tools = []
-        for t in all_tools:
-            permitted, reason = is_tool_permitted(t, user)
-            if permitted:
-                tools.append(t)
-            else:
-                logger.info(f"Tool '{t.name}' filtered out by governance policy: {reason}")
 
         llm_result_message = None
         

@@ -373,7 +373,11 @@ def run_blueprint(blueprint_id: int,
         conversation.state_tree = compacted
         update_fields = ['state_tree']
         macro_obj = compacted.get("macro_objective")
-        if macro_obj and str(macro_obj).strip():
+        existing_title = conversation.title or ""
+        is_pinned_namespace = existing_title.startswith(
+            ("Trial:", "Doctest:", "Metacognition Trial:", "NightManager:")
+        )
+        if macro_obj and str(macro_obj).strip() and not is_pinned_namespace:
             clean_title = str(macro_obj).strip().split("\n")[0][:80]
             if clean_title:
                 conversation.title = clean_title

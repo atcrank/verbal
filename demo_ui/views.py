@@ -595,7 +595,15 @@ def send_message(request):
     else:
         messages = conversation.as_messages()
         if not messages:
-            messages.append({"role": "system", "content": "You are a helpful study design assistant."})
+            from llm_api.prompt_identity import build_model_self_awareness_directive
+            direct_chat_sys = (
+                "You are a helpful study design assistant.\n\n"
+                + build_model_self_awareness_directive(
+                    include_state_tree=False,
+                    available_tools=[],
+                )
+            )
+            messages.append({"role": "system", "content": direct_chat_sys})
             
         included_context_json = request.POST.get('included_context', '[]')
         try:
