@@ -30,6 +30,17 @@ To ensure documentation lives closely with the code it describes, you MUST follo
 - **Rigor**: When reviewing doctests and Sphinx builds, always ask: *"How could this get better for the user reading it and trying to understand?"* Break down complex logic into digestible summaries.
 - **Formatting**: Use valid reStructuredText (RST). Pay close attention to indentation, especially for code blocks (`.. code-block:: python`) and directives.
 
+## Trial Doctest Authoring (`metacognition_trials/*.rst`)
+
+Trial `.rst` files are rendered directly into Sphinx HTML tutorials while executing via `pytest` + root `conftest.py` (`metacognition/trial_review.py`):
+1. **Separate the Three Layers of Role-Play**:
+   - *Narrative for the Reader*: Explain the motivating cognitive problem and step-by-step flow in plain prose.
+   - *Frontend User (`session = start_trial_session(blueprint="...")`)*: Role-play a user selecting a blueprint in `/demo/` and asking a natural domain question (`turn = session.ask(...)`)—never stuff `python_sandbox` tool names, `User.objects.get_or_create(... is_superuser=True)`, or `contextlib.redirect_stdout` boilerplate into the tutorial.
+   - *Trial Harness (`checks` + `session.write_report(...)`)*: Assert real side-effects (`turn.workspace_files`, `turn.read_file(...)`, `turn.sandbox_succeeded`, `turn.sandbox_stdout`) and concise, non-bloated answers.
+2. **Key Infrastructure Couplings**:
+   - `CODE_EXECUTION` tools (`python_sandbox`) require `Trusted Operators` group clearance (`metacognition/governance.py`), and trial workspaces must pin `state_tree["_workspace_dir"] = "doctests/metacognition"` so `Conversation.get_workspace_dir()` stays stable across `run_blueprint` title updates (`start_trial_session` handles both).
+   - Never run two `--reuse-db` `pytest` processes concurrently against `test_verbal`.
+
 ## Workflow Execution
 
 When instructed to review or update documentation:

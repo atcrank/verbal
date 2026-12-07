@@ -1,0 +1,143 @@
+Trial 4: High-Capacity Strategic Planning with Working-Memory Iteration
+=======================================================================
+
+Why This Pattern Matters
+------------------------
+Asking a small local model to design a multi-phase pilot study in a single free-form pass
+causes two predictable failures: either it produces shallow bullet lists, or it hits token
+limits mid-table before finishing the final phase. And in locked-down deployments
+(``AIR_GAPPED`` or ``RESTRICTED``), code-execution tools are unavailable.
+
+The **StrategicPlan** blueprint uses **zero external tools** and instead leans on Reason's
+**Conversation State Tree** (working memory) and **model-led iteration**:
+
+1. **Plan Strategy** (Pydantic ``StrategicPlan`` schema): Generates 3–5 ordered phases and
+   automatically loads them into ``Conversation.state_tree["tasks"]`` (``phase_1`` marked
+   ``IN_PROGRESS``, the rest ``PENDING``).
+2. **Elaborate Active Phase** (Pydantic ``PhaseElaboration`` schema + self-loop evaluator):
+   Uses ``format_focal_state_tree`` to show only the ``>> [ACTIVE]`` phase in detail while
+   collapsing siblings. After each phase's prerequisites, deliverables, and risks are recorded
+   and marked ``COMPLETED``, the evaluator inspects the working memory tree and asks
+   *"Are all phases at this tree level completed?"*—looping autonomously until none remain.
+3. **Compile & Critique Strategic Plan**: Synthesizes all completed phases from working memory
+   into a clean, unified Markdown deliverable without truncation.
+
+Roles in This Walkthrough
+-------------------------
+To keep the layers of role-play distinct:
+
+1. **The Researcher (Frontend User)**: Opens the Reason workbench (``/demo/``), selects the
+   **StrategicPlan** blueprint, and describes a 12-week operational pilot study in plain English.
+2. **The Harnessed Agent (Local Model + Blueprint)**: Loads the phases into ``state_tree``,
+   iterates through each active phase one turn at a time under evaluator supervision, and
+   compiles the final Markdown plan—without invoking ``python_sandbox``.
+3. **The Trial Harness (Doctest Verification)**: Confirms zero sandbox calls, verifies that
+   ``state_tree["tasks"]`` was populated and **every** phase was iteratively elaborated to
+   ``COMPLETED`` (``active_task is None``), and checks that the final Markdown plan completes
+   cleanly in :doc:`4. Strategic Plan (Report) <4. strategic_plan_report>`.
+
+Step 1: Open the Workbench and Confirm a Zero-Tool Blueprint
+------------------------------------------------------------
+In the Reason UI, selecting **StrategicPlan** attaches the three-step working-memory loop.
+Neither planning nor elaboration uses ``CODE_EXECUTION`` tools, so it runs in every lockdown
+mode:
+
+    >>> session = start_trial_session(blueprint="StrategicPlan")
+    >>> session.blueprint.name
+    'StrategicPlan'
+    >>> [step.name for step in session.steps]
+    ['Plan Strategy', 'Elaborate Active Item', 'Compile & Critique Strategic Plan']
+    >>> all(not step.available_tools.exists() for step in session.steps)
+    True
+
+Step 2: Submit a Pilot-Study Planning Request as a Frontend User
+----------------------------------------------------------------
+The researcher states the operational objective, constraints, and required plan elements:
+
+    >>> prompt = (
+    ...     "Design a 4-phase, 12-week pilot study to evaluate whether adding an automated pre-flight "
+    ...     "checklist reduces maintenance turnaround time for a fleet of 15 autonomous warehouse "
+    ...     "robots without increasing false-positive fault alerts. Include ordered phases, "
+    ...     "prerequisites, measurable deliverables, and key risks with contingencies."
+    ... )
+    >>> turn = session.ask(prompt)
+
+Step 3: Verify Working-Memory Population and Model-Led Phase Iteration
+----------------------------------------------------------------------
+Behind the scenes, *Plan Strategy* loaded the ordered phases into ``state_tree["tasks"]``,
+and *Elaborate Active Phase* iterated over each phase until the evaluator confirmed every
+phase at this tree level was ``COMPLETED``:
+
+    >>> state_tree = turn.raw_result.get("state_tree") or {}
+    >>> tasks = state_tree.get("tasks") or {}
+    >>> len(tasks) >= 3
+    True
+    >>> all(isinstance(v, dict) and v.get("status") == "COMPLETED" for v in tasks.values())
+    True
+    >>> distinct_resolutions = {
+    ...     v.get("resolution", "").strip() for v in tasks.values() if isinstance(v, dict) and v.get("resolution")
+    ... }
+    >>> len(distinct_resolutions) == len(tasks)
+    True
+    >>> state_tree.get("active_task") is None
+    True
+    >>> phase_turns = [
+    ...     m for m in turn.raw_result.get("internal_monologue", [])
+    ...     if m.get("step_name") == "Elaborate Active Item"
+    ... ]
+    >>> len(phase_turns) >= len(tasks)
+    True
+    >>> turn.sandbox_runs
+    0
+    >>> turn.route_to
+    'SUCCESS'
+
+Step 4: Verify the Complete Markdown Deliverable and Record the Report
+----------------------------------------------------------------------
+Finally, we verify that *Compile & Critique Strategic Plan* delivered a complete, structured
+Markdown plan covering the checklist, turnaround/alerts, and risks/contingencies without
+truncation, and record the deterministic checks to ``4. strategic_plan_report.rst``:
+
+    >>> resp = turn.response.strip()
+    >>> resp_lower = resp.lower()
+    >>> has_structure = any(marker in resp for marker in ("##", "**", "- ", "1."))
+    >>> ends_cleanly = resp[-1] in ".!*|`)" if resp else False
+    >>> has_domain_coverage = (
+    ...     "checklist" in resp_lower
+    ...     and any(k in resp_lower for k in ("turnaround", "alert", "false-positive", "false positive"))
+    ...     and any(k in resp_lower for k in ("risk", "contingen", "mitigat"))
+    ... )
+    >>> checks = [
+    ...     {
+    ...         "label": "loaded >= 3 phases into state_tree['tasks'] and iteratively completed each distinctly",
+    ...         "passed": (
+    ...             len(tasks) >= 3
+    ...             and all(isinstance(v, dict) and v.get("status") == "COMPLETED" for v in tasks.values())
+    ...             and len(distinct_resolutions) == len(tasks)
+    ...             and state_tree.get("active_task") is None
+    ...             and len(phase_turns) >= len(tasks)
+    ...             and turn.sandbox_runs == 0
+    ...         ),
+    ...         "detail": f"tasks={len(tasks)}, distinct={len(distinct_resolutions)}, phase_turns={len(phase_turns)}",
+    ...     },
+    ...     {
+    ...         "label": "final Markdown plan passed critique (SUCCESS) and completed cleanly without truncation",
+    ...         "passed": turn.route_to == "SUCCESS" and has_structure and ends_cleanly and len(resp) >= 300,
+    ...         "detail": f"route={turn.route_to}, len={len(resp)}, ends_cleanly={ends_cleanly}",
+    ...     },
+    ...     {
+    ...         "label": "final plan addresses checklist, metrics/alerts, and risks/contingencies",
+    ...         "passed": has_domain_coverage,
+    ...         "detail": f"has_structure={has_structure}",
+    ...     },
+    ... ]
+    >>> session.write_report(
+    ...     "4. strategic_plan",
+    ...     expected_outcome=(
+    ...         "Load >= 3 ordered phases into Conversation.state_tree['tasks'], iterate through every "
+    ...         "phase via Elaborate Active Phase until all are COMPLETED (zero sandbox tools), and "
+    ...         "compile a complete Markdown 12-week pilot plan covering checklist, metrics/alerts, and risks."
+    ...     ),
+    ...     checks=checks,
+    ... )
+    'PASSED'

@@ -4,9 +4,9 @@
 The `metacognition` app manages autonomous agent loops, tool execution, and cognitive blueprints. It acts as the orchestration layer for LangGraph-based workflows, translating database-defined `CognitiveBlueprint`s and `ReasoningStep`s into stateful graphs that process user conversations and background tasks.
 
 ## 2. Time and State
-* Map updated at 2026-09-25 12:25:00
-* on git branch feature/ticket-2.2-working-memory
-* with state tree working memory and dynamic focal projections
+* Map composed by Antigravity at 2026-12-04 10:36:00
+* on git branch feat/trial-1-counting-letters-pilot
+* with git hash 23fa81b
 
 ## 3. Component Directory
 * **Models**: `CognitiveBlueprint`: Defines an overarching AI workflow. `ReasoningStep`: A single node in a blueprint, detailing system prompts, LLM parameters, output schemas, sub-blueprint links, and connected tools.
@@ -25,4 +25,5 @@ The `metacognition` app manages autonomous agent loops, tool execution, and cogn
   - `actions.py`: The executable python functions that run inside the LangGraph nodes (e.g., calling the LLM, parsing tools, evaluating step success, schema action dispatchers).
   - `seed.py`: Idempotent data seeding for all default blueprints, reasoning steps, scheduled tasks, and capability-tagged tools.
   - `meta_tools.py`: The python functions representing tools available to the LLMs (e.g., `get_conversation_metrics`, `fetch_log_details`, `update_conversation_state`), hardened with domain model write allowlists.
-* **Other special components**: `metacognition_trials/`: Directory of Sphinx-compatible RST doctests used to simulate and verify multi-turn agent interactions and background jobs.
+  - `trial_review.py`: Runtime fact extraction (`collect_runtime_facts`), workspace/stdout scanning, frontend-equivalent doctest session helpers (`start_trial_session`, `TrialWorkbenchSession`, `TrialTurnResult`), and conditional post-trial diagnostic review (`run_post_trial_comparison`, invoked by root `conftest.py` and `demo_ui_trials/helpers.py`; skipped when deterministic checks already `PASSED`).
+* **Other special components**: `metacognition_trials/`: Sphinx-included RST behavioral doctests and generated `*_report.rst` traces. Requires `Trusted Operators` clearance for `CODE_EXECUTION` tools (`python_sandbox`) and `state_tree["_workspace_dir"] = "doctests/metacognition"` (handled automatically by `start_trial_session` in `conftest.py`) so trial artifacts stay isolated from `workspaces/conversations/`.

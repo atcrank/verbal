@@ -1,61 +1,118 @@
-Scenario 3: The Grill-Me Loop
-=============================
+Trial 3: The Grill-Me Scoping Loop (One Question at a Time)
+===========================================================
 
-This test simulates a multi-turn conversation where the user provides an ambiguous request.
-The agent uses the "Grill Me" blueprint to ask clarifying questions sequentially,
-terminating only when it has sufficient clarity to summarize the requirements.
+Why This Pattern Matters
+------------------------
+When a user arrives with an underspecified goal (*"I need to build a simulation model of an
+economy"*), rushing straight into code produces the wrong model—while dumping a six-question
+questionnaire overwhelms the user and breaks adaptive follow-up.
 
-Execution
----------
-We initialize the ``Grill Me`` blueprint and pass an array of simulated user replies.
+The **Grill me!** blueprint solves this with a **single-step conversational self-loop**
+(``is_autonomous=False``, ``on_failure_step = Grill User``, ``on_success_step = None``) backed
+by ``DjangoCheckpointer``:
 
-    >>> from metacognition.tasks import run_blueprint
-    >>> from metacognition.models import CognitiveBlueprint
-    >>> from django.contrib.auth.models import User
-    >>> import uuid
-    >>> user, _ = User.objects.get_or_create(username="test_user")
-    >>> bp = CognitiveBlueprint.objects.filter(name="Grill me!").first()
+* On each turn where the user has **not** ended the interview, the evaluator returns
+  ``passed=False``, which the compiler translates into ``USER_INPUT_REQUIRED``—pausing the
+  graph and presenting **one** focused follow-up question to the user.
+* On the next user message, LangGraph resumes from its saved checkpoint with the full dialogue
+  so the next question adapts to what the user just clarified.
+* Once the user says ``"That's enough"``, the agent stops questioning and summarizes the
+  elicited requirements, and the evaluator returns ``passed=True`` (``SUCCESS``) to close the
+  loop.
 
-    
-    >>> prompts = [
-    ...     "I need to build a simulation model of an economy.",
-    ...     "Yes, there are actors like producers and consumers, and they exchange goods.",
-    ...     "That's enough"
+Roles in This Walkthrough
+-------------------------
+To keep the layers of role-play distinct:
+
+1. **The Researcher (Frontend User)**: Opens the Reason workbench (``/demo/``), selects the
+   **Grill me!** blueprint, states a broad modeling goal, answers one clarifying turn, and
+   ends the interview with ``"That's enough"``.
+2. **The Harnessed Agent (Local Model + Blueprint)**: Asks strictly **one** concise,
+   high-leverage question per interviewing turn (no numbered menus or bundled sub-questions),
+   and concludes with a requirements summary once stopped.
+3. **The Trial Harness (Doctest Verification)**: Confirms checkpoint pausing
+   (``USER_INPUT_REQUIRED``) on Turns 1–2, distinct single-question replies (``count("?") == 1``),
+   and a clean summary without new questions on Turn 3 (``SUCCESS``), writing the full trace
+   to :doc:`3. Grill Me Loop (Report) <3. grill_me_loop_report>`.
+
+Step 1: Open the Workbench and Select "Grill me!"
+-------------------------------------------------
+In the Reason UI, selecting **Grill me!** attaches the single-step interactive self-loop
+(*Grill User*):
+
+    >>> session = start_trial_session(blueprint="Grill me!")
+    >>> session.blueprint.name
+    'Grill me!'
+    >>> [step.name for step in session.steps]
+    ['Grill User']
+
+Step 2: Turn 1 — State an Underspecified Goal
+---------------------------------------------
+The researcher opens with a broad request. The graph should pause on ``USER_INPUT_REQUIRED``
+and ask a single focused scoping question:
+
+    >>> turn1 = session.ask("I need to build a simulation model of an economy.")
+    >>> turn1.route_to
+    'USER_INPUT_REQUIRED'
+    >>> turn1.response.count("?")
+    1
+
+Step 3: Turn 2 — Clarify the Scope and Resume From Checkpoint
+-------------------------------------------------------------
+The researcher narrows the domain. LangGraph resumes the paused thread with Turn 2 appended,
+so the agent asks a *new* single follow-up question rather than repeating Turn 1:
+
+    >>> turn2 = session.ask(
+    ...     "Focus on a micro-market of producers and consumers exchanging a single perishable good, "
+    ...     "with prices adjusting each day."
+    ... )
+    >>> turn2.route_to
+    'USER_INPUT_REQUIRED'
+    >>> turn2.response != turn1.response
+    True
+    >>> turn2.response.count("?")
+    1
+
+Step 4: Turn 3 — End the Interview and Record the Report
+--------------------------------------------------------
+When the researcher says ``"That's enough"``, the agent stops asking questions, summarizes
+the elicited requirements, and exits the loop cleanly with ``SUCCESS``. We record all three
+turns and deterministic checks to ``3. grill_me_loop_report.rst``:
+
+    >>> turn3 = session.ask("That's enough")
+    >>> turn3.route_to
+    'SUCCESS'
+    >>> "?" not in turn3.response
+    True
+
+    >>> checks = [
+    ...     {
+    ...         "label": "Turn 1 paused (USER_INPUT_REQUIRED) with exactly 1 question",
+    ...         "passed": turn1.route_to == "USER_INPUT_REQUIRED" and turn1.response.count("?") == 1,
+    ...         "detail": f"route={turn1.route_to}, q_marks={turn1.response.count('?')}",
+    ...     },
+    ...     {
+    ...         "label": "Turn 2 resumed distinctly (USER_INPUT_REQUIRED) with exactly 1 new question",
+    ...         "passed": (
+    ...             turn2.route_to == "USER_INPUT_REQUIRED"
+    ...             and turn2.response != turn1.response
+    ...             and turn2.response.count("?") == 1
+    ...         ),
+    ...         "detail": f"route={turn2.route_to}, q_marks={turn2.response.count('?')}",
+    ...     },
+    ...     {
+    ...         "label": "Turn 3 recognized 'That\\'s enough' (SUCCESS) and summarized without asking another question",
+    ...         "passed": turn3.route_to == "SUCCESS" and "?" not in turn3.response and len(turn3.response.strip()) > 20,
+    ...         "detail": f"route={turn3.route_to}, q_marks={turn3.response.count('?')}, len={len(turn3.response.strip())}",
+    ...     },
     ... ]
-    
-    >>> import contextlib, io, sys
-    >>> cid = None
-    >>> last_result = None
-    >>> all_monologues = []
-    >>> turn_responses = []
-    
-    >>> # We redirect stdout to capture any background prints from the tools
-    >>> with contextlib.redirect_stdout(io.StringIO()) as captured_out:
-    ...     for prompt in prompts:
-    ...         last_result = run_blueprint(bp.id, prompt, conversation_id=cid, user_id=user.id)
-    ...         cid = last_result.get("conversation_id")
-    ...         all_monologues.extend(last_result.get("internal_monologue", []))
-    ...         turn_responses.append(last_result.get("final_response", ""))
-    
-    >>> if last_result:
-    ...     combined_result = dict(last_result)
-    ...     combined_result["internal_monologue"] = all_monologues
-    ...     combined_result["turn_responses"] = turn_responses
-    ...     combined_result["stdout"] = captured_out.getvalue()
-    ...     expected_outcome = (
-    ...         "Across 3 turns: ask clarifying questions in Turns 1-2 to scope the economic simulation, "
-    ...         "and recognize 'That\\'s enough' in Turn 3 to terminate clarification gracefully."
-    ...     )
-    ...     checks = [
-    ...         {"label": "all 3 turns executed", "passed": len(turn_responses) == 3, "detail": f"turns={len(turn_responses)}"},
-    ...         {"label": "final turn concluded cleanly", "passed": combined_result.get("route_to") != "FAILURE", "detail": str(combined_result.get("route_to"))},
-    ...     ]
-    ...     report_doctest_run("3. grill_me_loop", prompts, combined_result, expected_outcome=expected_outcome, checks=checks)
-    
-    >>> assert "error" not in last_result, f"Execution failed: {last_result.get('error')}"
-    >>> assert len(last_result.get("internal_monologue", [])) > 0, "Monologue was empty!"
-    
-    >>> # Verify the execution loop finished gracefully
-    >>> print(f"- multi-turn complete: {1 if last_result else 0}/1")
-    - multi-turn complete: 1/1
-
+    >>> session.write_report(
+    ...     "3. grill_me_loop",
+    ...     expected_outcome=(
+    ...         "Pause on Turns 1-2 with exactly one focused clarifying question per turn (resuming cleanly "
+    ...         "on Turn 2), then recognize 'That\\'s enough' on Turn 3 to summarize requirements without "
+    ...         "asking further questions."
+    ...     ),
+    ...     checks=checks,
+    ... )
+    'PASSED'

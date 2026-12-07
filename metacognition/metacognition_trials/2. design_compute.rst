@@ -1,53 +1,107 @@
-Scenario 1.3: Monte Carlo Simulation
-====================================
+Trial 2: Monte Carlo Simulation of a Coin-and-Dice Mixture
+==========================================================
 
-This advanced scenario tests mathematical modeling, the use of external libraries (``numpy``), 
-and multi-step reasoning. It requires the AI to first draft a strategy before writing code.
+Why This Problem Matters
+------------------------
+Suppose we flip a fair coin: on **HEADS** we roll a six-sided die (``D6``), and on **TAILS**
+we roll a twenty-sided die (``D20``). Because this is a two-component mixture distribution,
+the analytical moments are:
 
-Execution
----------
-We target the canonical ``ResearchEvaluation`` pipeline (Research, StrategicPlan, Sandboxed Execution, and Evaluator Critique).
+* **Expected value**: ``0.5 * 3.5 + 0.5 * 10.5 = 7.0``
+* **Population standard deviation**: ``sqrt(0.5 * (2.917 + 3.5^2) + 0.5 * (33.25 + 10.5^2) - 7.0^2) ≈ 5.51``
 
-    >>> from metacognition.tasks import run_blueprint
-    >>> from metacognition.models import CognitiveBlueprint
-    >>> from django.contrib.auth.models import User
-    >>> user, _ = User.objects.get_or_create(username="test_user", defaults={"is_staff": True, "is_superuser": True})
-    >>> if not (user.is_staff and user.is_superuser):
-    ...     user.is_staff = True
-    ...     user.is_superuser = True
-    ...     user.save(update_fields=["is_staff", "is_superuser"])
-    >>> bp = CognitiveBlueprint.objects.filter(name__startswith="ResearchEvaluation").first()
-    
+Small models frequently miscalculate mixture variance in prose (forgetting the between-component
+variance term). Using **ResearchEvaluation** lets the agent explicitly plan a Monte Carlo
+sampling strategy, write and execute the simulation in ``verbal_sandbox``, and report the
+empirical mean and standard deviation.
+
+Roles in This Walkthrough
+-------------------------
+To keep the layers of role-play distinct:
+
+1. **The Researcher (Frontend User)**: Opens the Reason workbench (``/demo/``), selects the
+   **ResearchEvaluation** blueprint, and asks for a Monte Carlo estimate of the mean and
+   standard deviation—without writing Python or naming internal sandbox tools.
+2. **The Harnessed Agent (Local Model + Blueprint)**: Walks through *Research* -> *Plan* ->
+   *Execute* -> *Critique*, composing a self-contained Python simulation in
+   ``sandbox_script.py``, running it in ``verbal_sandbox``, and reporting the printed metrics.
+3. **The Trial Harness (Doctest Verification)**: Confirms that a real simulation script was
+   written and executed (``RC=0``), that the sandbox printed both a mean near ``7.0`` and a
+   standard deviation near ``5.51``, and that the final reply accurately reports those figures
+   in :doc:`2. Design Compute (Report) <2. design_compute_report>`.
+
+Step 1: Open the Workbench and Select a Multi-Step Blueprint
+------------------------------------------------------------
+In the Reason UI, selecting **ResearchEvaluation** activates a four-step pipeline suited to
+planning a simulation before coding it:
+
+    >>> session = start_trial_session(blueprint="ResearchEvaluation")
+    >>> session.blueprint.name
+    'ResearchEvaluation'
+    >>> [step.name for step in session.steps]
+    ['Research', 'Plan', 'Execute', 'Critique']
+
+Step 2: Pose the Simulation Question as a Frontend User
+-------------------------------------------------------
+The researcher describes the random process and asks for a Monte Carlo estimate in plain
+English:
+
     >>> prompt = (
-    ...     "If we toss a fair coin to decide whether (HEADS) to roll a D6 (six-sided dice) "
-    ...     "or (TAILS) a D20 (20-sided dice), I want to use a simple monte carlo model to compute "
-    ...     "the expected average value and the standard deviation for a reasonably informative number of trials. "
-    ...     "Write the simulation script, run it, and tell me the mean and standard deviation."
+    ...     "If we toss a fair coin to decide whether (HEADS) to roll a D6 (six-sided die) "
+    ...     "or (TAILS) a D20 (20-sided die), estimate the expected value and standard deviation "
+    ...     "using a Monte Carlo simulation with enough trials to be informative."
     ... )
-    
-    >>> import contextlib, io, re
-    >>> with contextlib.redirect_stdout(io.StringIO()) as captured_out:
-    ...     result = run_blueprint(bp.id, prompt, user_id=user.id)
-    >>> result["stdout"] = captured_out.getvalue()
+    >>> turn = session.ask(prompt)
 
-    >>> expected_outcome = (
-    ...     "Run a Monte Carlo Python simulation in the sandbox (e.g. >= 10,000 trials) choosing D6 or D20 with "
-    ...     "50% probability each. Analytical expected value is 7.0 and population standard deviation is ~5.51."
-    ... )
-    >>> final_str = result.get("final_response", "")
-    >>> monologue = result.get("internal_monologue", [])
-    >>> ran_sandbox = any("Sandbox Execution Succeeded" in str(m.get("tool_result", "")) or "Sandbox Execution Succeeded" in str(m.get("output", "")) for m in monologue)
-    >>> nums = [float(x) for x in re.findall(r"\b\d+(?:\.\d+)?\b", final_str)]
-    >>> has_mean = any(6.5 <= n <= 7.5 for n in nums)
-    >>> has_std = any(4.8 <= n <= 6.2 for n in nums)
+Step 3: Inspect the Generated Simulation Script and Sandbox Output
+------------------------------------------------------------------
+Behind the scenes, *Execute* wrote ``sandbox_script.py`` in the conversation workspace and ran
+it inside ``verbal_sandbox``. We verify that a real Python file was created, executed cleanly,
+and printed numerical estimates matching the analytical mean (``7.0``) and standard deviation
+(``~5.51``):
+
+    >>> import re
+    >>> turn.workspace_files
+    ['sandbox_script.py']
+    >>> script_source = turn.read_file("sandbox_script.py")
+    >>> len(script_source.strip()) > 0 and "print" in script_source
+    True
+    >>> turn.sandbox_succeeded
+    True
+    >>> stdout_nums = [float(x) for x in re.findall(r"\b\d+(?:\.\d+)?\b", turn.sandbox_stdout.replace(",", ""))]
+    >>> any(6.5 <= n <= 7.5 for n in stdout_nums) and any(4.8 <= n <= 6.2 for n in stdout_nums)
+    True
+
+Step 4: Verify the User-Facing Reply and Record the Report
+----------------------------------------------------------
+*Critique* reads the sandbox ``stdout`` and presents the verified estimates to the researcher,
+while its evaluator gate confirms the reply matches the printed output. Finally, we record the
+deterministic checks to ``2. design_compute_report.rst`` and confirm a ``PASSED`` outcome:
+
+    >>> resp_nums = [float(x) for x in re.findall(r"\b\d+(?:\.\d+)?\b", turn.response.replace(",", ""))]
     >>> checks = [
-    ...     {"label": "sandbox simulation executed (RC=0)", "passed": ran_sandbox, "detail": "python_sandbox output recorded"},
-    ...     {"label": "mean near analytical 7.0", "passed": has_mean, "detail": f"numbers found: {nums[:10]}"},
-    ...     {"label": "std dev near analytical 5.51", "passed": has_std, "detail": f"numbers found: {nums[:10]}"},
+    ...     {
+    ...         "label": "created and ran Python simulation script in sandbox (RC=0)",
+    ...         "passed": "sandbox_script.py" in turn.workspace_files and turn.sandbox_succeeded,
+    ...         "detail": f"files={turn.workspace_files}",
+    ...     },
+    ...     {
+    ...         "label": "sandbox stdout and final response report mean near analytical 7.0",
+    ...         "passed": any(6.5 <= n <= 7.5 for n in stdout_nums) and any(6.5 <= n <= 7.5 for n in resp_nums),
+    ...         "detail": f"stdout={stdout_nums[:6]}, response={resp_nums[:6]}",
+    ...     },
+    ...     {
+    ...         "label": "sandbox stdout and final response report std dev near analytical 5.51",
+    ...         "passed": any(4.8 <= n <= 6.2 for n in stdout_nums) and any(4.8 <= n <= 6.2 for n in resp_nums),
+    ...         "detail": f"stdout={stdout_nums[:6]}, response={resp_nums[:6]}",
+    ...     },
     ... ]
-    >>> report_doctest_run("2. design_compute", prompt, result, expected_outcome=expected_outcome, checks=checks)
-
-    >>> assert "error" not in result, f"Execution failed: {result.get('error')}"
-    >>> assert len(monologue) > 0 and bool(final_str), "Blueprint produced empty output"
-    >>> print(f"- complete attempt: {1 if final_str else 0}/1")
-    - complete attempt: 1/1
+    >>> session.write_report(
+    ...     "2. design_compute",
+    ...     expected_outcome=(
+    ...         "Write and execute a Monte Carlo Python simulation in sandbox_script.py (RC=0) "
+    ...         "choosing D6 or D20 with 50% probability each; report mean near 7.0 and std dev near 5.51."
+    ...     ),
+    ...     checks=checks,
+    ... )
+    'PASSED'
