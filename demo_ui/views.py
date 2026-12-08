@@ -27,10 +27,12 @@ def _build_blueprint_streaming_markup(
     status_badge: str = "Dispatched",
     status_text: str = "Executing cognitive blueprint asynchronously...",
 ) -> str:
-    return f"""<div id="blueprint-exec-{run_id}" data-signals="{{isStreaming: true}}" data-on-load="@get('/api/meta/stream_blueprint/?run_id={run_id}&log_id={log_id}')">
-<div id="blueprint-visualizer" class="blueprint-visualizer"></div>
+    import re
+    safe_sig = f"isStreaming_{re.sub(r'[^a-zA-Z0-9_]', '_', str(run_id))}"
+    return f"""<div id="blueprint-exec-{run_id}" data-signals="{{{safe_sig}: true}}" data-on-load="@get('/api/meta/stream_blueprint/?run_id={run_id}&log_id={log_id}')">
+<div id="blueprint-visualizer-{run_id}" class="blueprint-visualizer"></div>
 <div class="blueprint-status-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
-    <div id="blueprint-status" class="agent-step active" style="flex: 1; margin-bottom: 0;">
+    <div id="blueprint-status-{run_id}" class="agent-step active" style="flex: 1; margin-bottom: 0;">
         <span class="badge">{status_badge}</span>
         <strong>{status_text}</strong>
     </div>
@@ -38,18 +40,18 @@ def _build_blueprint_streaming_markup(
         type="button"
         id="blueprint-stop-btn-{run_id}"
         class="btn-stop-blueprint"
-        data-show="$isStreaming"
+        data-show="${safe_sig}"
         onclick="window.cancelBlueprintRun('{run_id}', this)"
         title="Stop this blueprint run at the next step boundary"
         style="padding: 5px 12px; border-radius: 6px; border: 1px solid #ef4444; background: rgba(239, 68, 68, 0.14); color: #f87171; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap;"
     >⏹ Stop</button>
 </div>
-<div id="tool-approval-container"></div>
-<details id="blueprint-thinking-trace" class="blueprint-thinking-trace" data-attr-open="$isStreaming" open>
-    <summary class="thinking-trace-summary" id="thinking-trace-summary">💭 Thinking Trace (0 steps)</summary>
-    <div id="monologue-stream" class="thinking-trace-content"></div>
+<div id="tool-approval-container-{run_id}"></div>
+<details id="blueprint-thinking-trace-{run_id}" class="blueprint-thinking-trace" data-attr-open="${safe_sig}" open>
+    <summary class="thinking-trace-summary" id="thinking-trace-summary-{run_id}">💭 Thinking Trace (0 steps)</summary>
+    <div id="monologue-stream-{run_id}" class="thinking-trace-content"></div>
 </details>
-<div id="blueprint-final-response" class="blueprint-final-response"></div>
+<div id="blueprint-final-response-{run_id}" class="blueprint-final-response"></div>
 </div>"""
 
 
