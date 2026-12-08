@@ -351,6 +351,40 @@
             return div.innerHTML;
         }
 
+        // Request cancellation of an active asynchronous blueprint run
+        window.cancelBlueprintRun = async function(runId, btn) {
+            if (!runId) return;
+            const csrfInput = document.querySelector('[name=csrfmiddlewaretoken]');
+            const cookieMatch = document.cookie.match(/csrftoken=([^;]+)/);
+            const csrfToken = csrfInput ? csrfInput.value : (cookieMatch ? cookieMatch[1] : '');
+
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = 'Stopping...';
+                btn.style.opacity = '0.65';
+            }
+            try {
+                const resp = await fetch('/api/meta/cancel_blueprint/', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {}),
+                    },
+                    body: JSON.stringify({ run_id: runId }),
+                });
+                if (!resp.ok) {
+                    throw new Error('HTTP ' + resp.status);
+                }
+            } catch (err) {
+                console.error('Failed to cancel blueprint run:', err);
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = '⏹ Stop';
+                    btn.style.opacity = '1';
+                }
+            }
+        };
+
         // Multi-Stage Dynamic Thinking Indicator on Send with Live Elapsed Timer & Form Locking
         document.body.addEventListener('htmx:beforeRequest', function(e) {
             const form = (e.detail.elt && e.detail.elt.id === 'chat-form') 

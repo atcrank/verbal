@@ -1091,6 +1091,29 @@ class AsyncStreamingAndGovernanceTests(TransactionTestCase):
             self.assertEqual(resp_approve.status_code, 200)
             self.assertEqual(resp_approve.json().get("status"), "resumed")
 
+    def test_demo_ui_streaming_markup_renders_stop_button_and_cancelled_frame(self):
+        """Verifies demo_ui streaming markup includes a Stop button wired to cancelBlueprintRun and cancelled SSE hides it."""
+        from demo_ui.views import _build_blueprint_streaming_markup
+        from metacognition.api import _render_blueprint_event_frames
+
+        markup = _build_blueprint_streaming_markup(run_id="run-stop-42", log_id=99)
+        self.assertIn('id="blueprint-stop-btn-run-stop-42"', markup)
+        self.assertIn('data-show="$isStreaming"', markup)
+        self.assertIn("window.cancelBlueprintRun('run-stop-42', this)", markup)
+
+        frames, should_stop = _render_blueprint_event_frames(
+            run_id="run-stop-42",
+            event_type="cancelled",
+            payload={"message": "Execution cancelled by user."},
+            target_bp=self.bp,
+            completed_step_names=[],
+            failed_step_names=[],
+        )
+        self.assertTrue(should_stop)
+        combined = "\n".join(frames)
+        self.assertIn("Execution halted by user.", combined)
+        self.assertIn('"isStreaming": false', combined)
+
     def test_execute_blueprint_async_mode(self):
         """Ticket 2.1: Verifies /api/meta/execute_blueprint/ returns task_id and stream_url with async_mode=True."""
         import json

@@ -29,9 +29,20 @@ def _build_blueprint_streaming_markup(
 ) -> str:
     return f"""<div id="blueprint-exec-{run_id}" data-signals="{{isStreaming: true}}" data-on-load="@get('/api/meta/stream_blueprint/?run_id={run_id}&log_id={log_id}')">
 <div id="blueprint-visualizer" class="blueprint-visualizer"></div>
-<div id="blueprint-status" class="agent-step active">
-    <span class="badge">{status_badge}</span>
-    <strong>{status_text}</strong>
+<div class="blueprint-status-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+    <div id="blueprint-status" class="agent-step active" style="flex: 1; margin-bottom: 0;">
+        <span class="badge">{status_badge}</span>
+        <strong>{status_text}</strong>
+    </div>
+    <button
+        type="button"
+        id="blueprint-stop-btn-{run_id}"
+        class="btn-stop-blueprint"
+        data-show="$isStreaming"
+        onclick="window.cancelBlueprintRun('{run_id}', this)"
+        title="Stop this blueprint run at the next step boundary"
+        style="padding: 5px 12px; border-radius: 6px; border: 1px solid #ef4444; background: rgba(239, 68, 68, 0.14); color: #f87171; font-size: 0.78rem; font-weight: 600; cursor: pointer; white-space: nowrap;"
+    >⏹ Stop</button>
 </div>
 <div id="tool-approval-container"></div>
 <details id="blueprint-thinking-trace" class="blueprint-thinking-trace" data-attr-open="$isStreaming" open>
