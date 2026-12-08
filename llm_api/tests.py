@@ -2931,3 +2931,82 @@ class WS52SafetensorsPreadLoadingTests(TestCase):
         self.assertEqual(service.load_state, "loaded")
         self.assertEqual(order, [("from_pretrained", True)])
 
+
+class SystemPromptRoleHandlingTests(TestCase):
+    """Verifies /api/llm/generate_response/ emits exactly one system message at index 0 across turns."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        self.user = User.objects.create_user(username="sys_prompt_tester", password="pw")
+
+    def test_single_system_prompt_at_index_zero_and_override_on_followup(self):
+        import json
+        from django.test import RequestFactory
+        from unittest.mock import patch
+        from llm_api.api import GenerateIn, generate_response
+        from llm_api.models import Conversation
+
+        captured = []
+
+        def fake_generate(messages, **kwargs):
+            captured.append([dict(m) for m in messages])
+            return ["Acknowledged."]
+
+        fake_request = RequestFactory().post("/api/llm/generate_response/")
+        fake_request.auth = self.user
+        fake_request.user = self.user
+
+        with patch("llm_api.apps.service_registry.ai_service.generate_response2", side_effect=fake_generate), \
+             patch("llm_api.apps.service_registry.ai_service.clean_response", side_effect=lambda s: s), \
+             patch("llm_api.apps.service_registry.ai_service.count_conversation_tokens", return_value=42):
+            # Turn 1: new conversation with custom system prompt
+            resp1 = generate_response(
+                fake_request,
+                GenerateIn(
+                    system_prompt="You are a concise statistician.",
+                    user_prompt="Hello turn 1",
+                    skip_rag=True,
+                ),
+            )
+            conv_id = json.loads(resp1.content)["conversation_id"] if hasattr(resp1, "content") else resp1["conversation_id"]
+            self.assertEqual([m["role"] for m in captured[0]], ["system", "user"])
+            self.assertIn("You are a concise statistician.", captured[0][0]["content"])
+
+            # Turn 2: follow-up without override preserves root system prompt without duplicating it
+            generate_response(
+                fake_request,
+                GenerateIn(
+                    conversation_id=str(conv_id),
+                    user_prompt="Hello turn 2",
+                    skip_rag=True,
+                ),
+            )
+            roles_turn2 = [m["role"] for m in captured[1]]
+            self.assertEqual(roles_turn2.count("system"), 1)
+            self.assertEqual(roles_turn2[0], "system")
+            self.assertEqual(roles_turn2, ["system", "user", "assistant", "user"])
+            # Uncertainty directive is not duplicated across turns
+            self.assertEqual(
+                captured[1][0]["content"].count("explicitly ask the user if they would like you to search"),
+                1,
+            )
+
+            # Turn 3: explicit system_prompt override replaces messages[0] cleanly
+            generate_response(
+                fake_request,
+                GenerateIn(
+                    conversation_id=str(conv_id),
+                    system_prompt="You are now a critical reviewer.",
+                    user_prompt="Critique our discussion",
+                    skip_rag=True,
+                ),
+            )
+            roles_turn3 = [m["role"] for m in captured[2]]
+            self.assertEqual(roles_turn3.count("system"), 1)
+            self.assertEqual(roles_turn3[0], "system")
+            self.assertIn("You are now a critical reviewer.", captured[2][0]["content"])
+            self.assertNotIn("concise statistician", captured[2][0]["content"])
+            self.assertTrue(Conversation.objects.filter(id=conv_id).exists())
+
+

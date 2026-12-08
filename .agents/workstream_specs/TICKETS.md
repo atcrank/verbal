@@ -9,7 +9,7 @@
 - [x] [Feature] Demo UI Doctests (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
   *Summary*: Set up and execute Playwright-driven doctests to automate testing of the Demo UI and capture animated screenshots of the features.
 
-- [ ] [Bug/Improvement] LLM API Message Roles (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
+- [x] [Bug/Improvement] LLM API Message Roles (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
   *Summary*: Resolve the TODO in llm_api/api.py regarding the system prompt appearing only once and subsequent messages not being typed as system prompts.
 
 - [ ] [Feature] Background Resources Multi-reading (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
