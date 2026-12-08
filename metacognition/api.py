@@ -136,7 +136,7 @@ def dispatch_blueprint(request, payload: BlueprintDispatchIn):
 @ensure_csrf_cookie
 def cancel_blueprint(request, payload: CancelBlueprintIn):
     """
-    Cancels an active blueprint run by setting the cancellation flag in Redis.
+    Cancels an active blueprint run by setting the PostgreSQL runtime cancellation flag.
     """
     set_cancellation_flag(payload.run_id)
     return JsonResponse({
