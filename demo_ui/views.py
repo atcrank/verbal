@@ -1301,6 +1301,13 @@ def fill_grips_stub(request, concept_id):
     sync = request.GET.get('sync') == 'true' or request.POST.get('sync') == 'true' or is_immediate
 
     try:
+        from metacognition.governance import is_chat_only_mode
+        if is_chat_only_mode():
+            return HttpResponse(
+                '<span style="color: #b91c1c; font-size: 0.72rem; font-weight: 600;">Blocked in CHAT-ONLY mode.</span>',
+                status=403,
+            )
+
         if sync:
             from grips.tasks import generate_concept_narrative
             func = getattr(generate_concept_narrative, "func", generate_concept_narrative)

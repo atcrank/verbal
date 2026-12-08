@@ -4,7 +4,7 @@ Trial 5: Layered Tool Governance, User Clearance & Lockdown Modes
 Why This Pattern Matters
 ------------------------
 In deployed environments, running model-written Python inside a sandbox container is often
-disabled at the host level (``AIR_GAPPED`` or ``RESTRICTED`` mode) or restricted to authorized
+disabled at the host level (``CHAT_ONLY`` or ``RESTRICTED`` mode) or restricted to authorized
 operators (``CONTROLLED`` mode). A safe cognitive platform must enforce those boundaries at
 both the UI and execution layers—without breaking pure-reasoning blueprints—and inform the
 active model of the restriction level via ``[MODEL SELF-AWARENESS]`` so it never claims to run

@@ -79,9 +79,11 @@ def user_profile(request):
     Provides account identity, permission badges, active platform lockdown status,
     and direct navigation links across the Reason workbench and tools.
     """
+    from metacognition.governance import get_lockdown_level
+
     user = request.user
     user_groups = list(user.groups.values_list("name", flat=True))
-    lockdown_level = getattr(settings, "VERBAL_LOCKDOWN_LEVEL", "CONTROLLED")
+    lockdown_level = get_lockdown_level()
 
     context = {
         "user": user,

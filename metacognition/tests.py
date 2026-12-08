@@ -1786,7 +1786,7 @@ class SystemJanitorTests(TestCase):
 class ToolGovernancePolicyTests(TestCase):
     """
     Unit tests for WS17 Layered Tool Governance:
-    - Tier 1 settings clamps (AIR_GAPPED, CONTROLLED, DEVELOPMENT)
+    - Tier 1 settings clamps (CHAT_ONLY, RESTRICTED, CONTROLLED, DEVELOPMENT)
     - Tier 2 tool capability categories and write_django_model allowlist
     - Tier 3 user clearance level resolution
     """
@@ -1798,7 +1798,7 @@ class ToolGovernancePolicyTests(TestCase):
         self.trusted_user.save()
         self.admin_user = User.objects.create_superuser(username="admin_user", password="password123")
 
-    def test_is_tool_permitted_in_air_gapped_mode(self):
+    def test_is_tool_permitted_in_restricted_mode(self):
         from metacognition.governance import is_tool_permitted, ToolCapability, ClearanceLevel
         from unittest.mock import MagicMock
 
@@ -1807,11 +1807,11 @@ class ToolGovernancePolicyTests(TestCase):
         meta_tool = MagicMock(name="meta_tool", capability_category=ToolCapability.META_GOVERNANCE, required_clearance=ClearanceLevel.ADMIN, is_active=True)
 
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
             ALLOW_MODEL_CODE_EXECUTION=False,
             ALLOW_AGENT_SELF_MODIFICATION=False
         ):
-            # Read tool permitted for everyone
+            # Read tool permitted for everyone in RESTRICTED
             ok, msg = is_tool_permitted(read_tool, self.standard_user)
             self.assertTrue(ok)
 
@@ -1828,6 +1828,59 @@ class ToolGovernancePolicyTests(TestCase):
             ok, msg = is_tool_permitted(meta_tool, self.admin_user)
             self.assertFalse(ok)
             self.assertIn("meta-tool", msg)
+
+    def test_chat_only_blocks_all_tools_writes_and_blueprints(self):
+        from metacognition.governance import (
+            is_tool_permitted,
+            evaluate_blueprint_governance,
+            get_lockdown_level,
+            ToolCapability,
+            ClearanceLevel,
+        )
+        from metacognition.meta_tools import write_django_model
+        from metacognition.models import CognitiveBlueprint, ReasoningStep
+        from metacognition.tasks import run_blueprint
+        from unittest.mock import MagicMock
+
+        read_tool = MagicMock(name="search_rag_chunks", capability_category=ToolCapability.READ_ONLY, required_clearance=ClearanceLevel.STANDARD, is_active=True)
+        state_tool = MagicMock(name="update_node_narrative", capability_category=ToolCapability.STATE_MUTATION, required_clearance=ClearanceLevel.STANDARD, is_active=True)
+
+        pure_bp = CognitiveBlueprint.objects.create(name="Pure Chat BP", description="Zero-tool blueprint")
+        ReasoningStep.objects.create(blueprint=pure_bp, name="Ask Step", is_start_node=True, system_prompt="Ask a question.")
+
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY"):
+            # Even READ_ONLY and STATE_MUTATION tools are blocked for ADMIN in CHAT_ONLY
+            ok_read, msg_read = is_tool_permitted(read_tool, self.admin_user)
+            self.assertFalse(ok_read)
+            self.assertIn("CHAT_ONLY", msg_read)
+
+            ok_state, _ = is_tool_permitted(state_tool, self.admin_user)
+            self.assertFalse(ok_state)
+
+            # Domain model writes are blocked in CHAT_ONLY
+            res_write = write_django_model({}, {
+                "app_label": "grips",
+                "model_name": "ConceptNode",
+                "action": "create",
+                "parameters": {"title": "Blocked In Chat Only"},
+            })
+            self.assertIn("Error: Security violation", res_write)
+            self.assertIn("CHAT_ONLY", res_write)
+
+            # Even a zero-tool blueprint is unconditionally LOCKED and blocked by run_blueprint
+            compat = evaluate_blueprint_governance(pure_bp, self.admin_user)
+            self.assertEqual(compat["status"], "LOCKED")
+            self.assertTrue(compat["is_locked"])
+            self.assertIn("CHAT_ONLY", compat["tooltip"])
+
+            run_res = run_blueprint(pure_bp.id, "Hello", user_id=self.admin_user.id)
+            self.assertEqual(run_res.get("status"), 403)
+            self.assertIn("CHAT_ONLY", run_res.get("error", ""))
+
+        # Retired AIR_GAPPED / TEXT_ONLY / unknown levels fail closed to CHAT_ONLY
+        for retired in ("AIR_GAPPED", "TEXT_ONLY", "LOCKED", "UNKNOWN_TYPO"):
+            with self.settings(VERBAL_LOCKDOWN_LEVEL=retired):
+                self.assertEqual(get_lockdown_level(), "CHAT_ONLY")
 
     def test_is_tool_permitted_controlled_mode_with_clearance(self):
         from metacognition.governance import is_tool_permitted, ToolCapability, ClearanceLevel
@@ -1862,11 +1915,11 @@ class ToolGovernancePolicyTests(TestCase):
         self.assertFalse(ok)
         self.assertIn("inactive", msg)
 
-    def test_write_django_model_allowlist_enforcement_in_air_gapped(self):
+    def test_write_django_model_allowlist_enforcement_in_restricted(self):
         from metacognition.meta_tools import write_django_model
 
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
             ALLOW_AGENT_SELF_MODIFICATION=False
         ):
             # 1. Attacking ToolDefinition must be rejected
@@ -1888,7 +1941,7 @@ class ToolGovernancePolicyTests(TestCase):
             })
             self.assertIn("Error: Security violation", res2)
 
-            # 3. Attacking CognitiveBlueprint in AIR_GAPPED mode must be rejected
+            # 3. Attacking CognitiveBlueprint in RESTRICTED mode must be rejected
             res3 = write_django_model({}, {
                 "app_label": "metacognition",
                 "model_name": "CognitiveBlueprint",
@@ -1948,10 +2001,10 @@ class ToolGovernancePolicyTests(TestCase):
         )
 
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
             ALLOW_MODEL_CODE_EXECUTION=False
         ):
-            # Direct invocation via execute_tool in AIR_GAPPED mode must return governance violation
+            # Direct invocation via execute_tool in RESTRICTED mode must return governance violation
             res = execute_tool(code_tool, {"user": self.standard_user}, {})
             self.assertIn("Error: Governance violation", res)
             self.assertIn("requires code execution", res)
@@ -1979,7 +2032,7 @@ class ToolGovernancePolicyTests(TestCase):
         step.available_tools.add(read_tool, code_tool)
 
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
             ALLOW_MODEL_CODE_EXECUTION=False
         ):
             with patch("llm_api.ai_service.AIService.generate_response2") as mock_gen, \
@@ -2006,7 +2059,7 @@ class ToolGovernancePolicyTests(TestCase):
                 self.assertTrue(len(monologue) > 0)
                 sys_prompt = monologue[0].get("system_prompt", "")
                 self.assertIn("[SYSTEM GOVERNANCE DIRECTIVE]", sys_prompt)
-                self.assertIn("Active Lockdown Mode: AIR_GAPPED", sys_prompt)
+                self.assertIn("Active Lockdown Mode: RESTRICTED", sys_prompt)
 
                 # Verify mock_gen received tools: only read_tool should be present, code_tool filtered out
                 call_kwargs = mock_gen.call_args.kwargs
@@ -2032,7 +2085,7 @@ class ToolGovernancePolicyTests(TestCase):
         )
         step.available_tools.add(read_tool)
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="RESTRICTED", ALLOW_MODEL_CODE_EXECUTION=False):
             compat = evaluate_blueprint_governance(bp, self.standard_user)
             self.assertEqual(compat["status"], "READY")
             self.assertFalse(compat["is_locked"])
@@ -2056,12 +2109,12 @@ class ToolGovernancePolicyTests(TestCase):
         )
         step.available_tools.add(code_tool)
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="RESTRICTED", ALLOW_MODEL_CODE_EXECUTION=False):
             compat = evaluate_blueprint_governance(bp, self.standard_user)
             self.assertEqual(compat["status"], "LOCKED")
             self.assertTrue(compat["is_locked"])
             self.assertIn("Requires Code Execution", compat["tooltip"])
-            self.assertIn("AIR_GAPPED", compat["tooltip"])
+            self.assertIn("RESTRICTED", compat["tooltip"])
 
     def test_evaluate_blueprint_governance_degraded(self):
         from metacognition.governance import evaluate_blueprint_governance
@@ -2084,7 +2137,7 @@ class ToolGovernancePolicyTests(TestCase):
         )
         step.available_tools.add(read_tool, code_tool)
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="RESTRICTED", ALLOW_MODEL_CODE_EXECUTION=False):
             compat = evaluate_blueprint_governance(bp, self.standard_user)
             self.assertEqual(compat["status"], "DEGRADED")
             self.assertFalse(compat["is_locked"])
@@ -2131,9 +2184,9 @@ class ToolGovernancePolicyTests(TestCase):
             response = middleware(request)
             self.assertEqual(response.headers.get("X-Verbal-Lockdown-Level"), "RESTRICTED")
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED"):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY"):
             response = middleware(request)
-            self.assertEqual(response.headers.get("X-Verbal-Lockdown-Level"), "AIR_GAPPED")
+            self.assertEqual(response.headers.get("X-Verbal-Lockdown-Level"), "CHAT_ONLY")
 
     def test_governance_context_processor(self):
         from django.test import RequestFactory
@@ -2143,12 +2196,14 @@ class ToolGovernancePolicyTests(TestCase):
         request = factory.get("/demo/")
         request.user = self.standard_user
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY", ALLOW_MODEL_CODE_EXECUTION=False):
             ctx = governance_context(request)
             self.assertIn("governance", ctx)
             gov = ctx["governance"]
-            self.assertEqual(gov["lockdown_level"], "AIR_GAPPED")
-            self.assertEqual(gov["badge_label"], "AIR-GAPPED")
+            self.assertEqual(gov["lockdown_level"], "CHAT_ONLY")
+            self.assertEqual(gov["badge_label"], "CHAT-ONLY")
+            self.assertFalse(gov["blueprints_allowed"])
+            self.assertFalse(gov["model_tools_allowed"])
             self.assertIn("BLOCKED", gov["code_exec_display"])
             self.assertEqual(gov["user_clearance"], "STANDARD")
 
@@ -2177,7 +2232,7 @@ class ToolGovernancePolicyTests(TestCase):
         })
         request.user = self.standard_user
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY", ALLOW_MODEL_CODE_EXECUTION=False):
             response = send_message(request)
             self.assertEqual(response.status_code, 403)
             self.assertIn("Execution Blocked by Governance Policy", response.content.decode("utf-8"))
@@ -2199,7 +2254,7 @@ class ToolGovernancePolicyTests(TestCase):
         )
         step.available_tools.add(code_tool)
 
-        with self.settings(VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED", ALLOW_MODEL_CODE_EXECUTION=False):
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY", ALLOW_MODEL_CODE_EXECUTION=False):
             result = run_blueprint(bp.id, "Hello", user_id=self.standard_user.id)
             self.assertEqual(result.get("status"), 403)
             self.assertIn("Blueprint execution blocked", result.get("error", ""))
@@ -2214,7 +2269,7 @@ class ToolGovernanceHostingBackendTests(TestCase):
     3. Ollama (Containerized local models)
 
     Verifies:
-    - Host-level lockdown policies (AIR_GAPPED, TEXT_ONLY, RESTRICTED)
+    - Host-level lockdown policies (CHAT_ONLY, RESTRICTED)
     - Dynamic injection of [SYSTEM GOVERNANCE DIRECTIVE]
     - Dynamic payload tool stripping (prohibited tools stripped before request dispatch)
     - Tool execution gateway invariant checks blocking unauthorized execution
@@ -2330,9 +2385,9 @@ class ToolGovernanceHostingBackendTests(TestCase):
             "usage": {"prompt_tokens": 15, "completion_tokens": 10}
         }
 
-        # 1. Test AIR_GAPPED Mode
+        # 1. Test CHAT_ONLY Mode (all tools stripped)
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY",
             ALLOW_MODEL_CODE_EXECUTION=False,
             ALLOW_AGENT_SELF_MODIFICATION=False
         ):
@@ -2366,18 +2421,17 @@ class ToolGovernanceHostingBackendTests(TestCase):
                 messages = payload.get("messages", [])
                 sys_content = messages[0].get("content", "") if messages else ""
                 self.assertIn("[SYSTEM GOVERNANCE DIRECTIVE]", sys_content)
-                self.assertIn("Active Lockdown Mode: AIR_GAPPED", sys_content)
+                self.assertIn("Active Lockdown Mode: CHAT_ONLY", sys_content)
 
-                # Verify payload tools: code_tool is stripped out, only read_tool remains
+                # Verify payload tools: ALL tools stripped in CHAT_ONLY
                 payload_tools = payload.get("tools", [])
                 tool_names = [t.get("function", {}).get("name") for t in payload_tools]
-                self.assertIn("test_backend_read_tool", tool_names)
-                self.assertNotIn("test_backend_code_tool", tool_names)
+                self.assertEqual(tool_names, [])
 
-            # Gateway Invariant: Even if PyTorch model hallucinates a code_tool execution, execute_tool blocks it
+            # Gateway Invariant: Even if PyTorch model hallucinates a tool execution, execute_tool blocks it
             exec_res = execute_tool(self.code_tool, {"user": self.standard_user}, {"code": "print('attack')"})
             self.assertIn("Error: Governance violation", exec_res)
-            self.assertIn("requires code execution", exec_res)
+            self.assertIn("CHAT_ONLY", exec_res)
 
         # 2. Test RESTRICTED Mode
         with self.settings(
@@ -2425,9 +2479,9 @@ class ToolGovernanceHostingBackendTests(TestCase):
             "usage": {"prompt_tokens": 20, "completion_tokens": 12}
         }
 
-        # 1. Test AIR_GAPPED Mode with vLLM
+        # 1. Test CHAT_ONLY Mode with vLLM (all tools stripped)
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+            VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY",
             ALLOW_MODEL_CODE_EXECUTION=False,
             VLLM_BASE_URL="http://vllm-test:8000"
         ):
@@ -2461,13 +2515,12 @@ class ToolGovernanceHostingBackendTests(TestCase):
                 # Verify directive injection in vLLM system prompt
                 sys_content = payload.get("messages", [])[0].get("content", "")
                 self.assertIn("[SYSTEM GOVERNANCE DIRECTIVE]", sys_content)
-                self.assertIn("Active Lockdown Mode: AIR_GAPPED", sys_content)
+                self.assertIn("Active Lockdown Mode: CHAT_ONLY", sys_content)
 
-                # Verify tools payload to vLLM strips prohibited code execution tool
+                # Verify tools payload to vLLM strips all tools in CHAT_ONLY
                 payload_tools = payload.get("tools", [])
                 tool_names = [t.get("function", {}).get("name") for t in payload_tools]
-                self.assertIn("test_backend_read_tool", tool_names)
-                self.assertNotIn("test_backend_code_tool", tool_names)
+                self.assertEqual(tool_names, [])
 
             # Gateway check: execution blocked
             exec_res = execute_tool(self.code_tool, {"user": self.standard_user}, {"code": "print('attack')"})
@@ -2520,9 +2573,9 @@ class ToolGovernanceHostingBackendTests(TestCase):
             "usage": {"prompt_tokens": 18, "completion_tokens": 8}
         }
 
-        # Test TEXT_ONLY (alias for AIR_GAPPED) with Ollama
+        # Test CHAT_ONLY with Ollama (all tools stripped)
         with self.settings(
-            VERBAL_LOCKDOWN_LEVEL="TEXT_ONLY",
+            VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY",
             ALLOW_MODEL_CODE_EXECUTION=False,
             OLLAMA_BASE_URL="http://ollama-test:11434"
         ):
@@ -2553,16 +2606,15 @@ class ToolGovernanceHostingBackendTests(TestCase):
                 self.assertIn("ollama-test:11434", url)
                 self.assertEqual(payload.get("model"), self.ollama_model.hf_model_id)
 
-                # Verify directive injection in Ollama system prompt (normalized to AIR_GAPPED)
+                # Verify directive injection in Ollama system prompt
                 sys_content = payload.get("messages", [])[0].get("content", "")
                 self.assertIn("[SYSTEM GOVERNANCE DIRECTIVE]", sys_content)
-                self.assertIn("Active Lockdown Mode: AIR_GAPPED", sys_content)
+                self.assertIn("Active Lockdown Mode: CHAT_ONLY", sys_content)
 
-                # Verify payload tools to Ollama excludes code tool
+                # Verify payload tools to Ollama strips all tools in CHAT_ONLY
                 payload_tools = payload.get("tools", [])
                 tool_names = [t.get("function", {}).get("name") for t in payload_tools]
-                self.assertIn("test_backend_read_tool", tool_names)
-                self.assertNotIn("test_backend_code_tool", tool_names)
+                self.assertEqual(tool_names, [])
 
             # Gateway check: execution blocked
             exec_res = execute_tool(self.code_tool, {"user": self.standard_user}, {"code": "print('attack')"})
@@ -2684,7 +2736,7 @@ class ToolGovernanceHostingBackendTests(TestCase):
             self.config.save()
 
             with self.settings(
-                VERBAL_LOCKDOWN_LEVEL="AIR_GAPPED",
+                VERBAL_LOCKDOWN_LEVEL="RESTRICTED",
                 ALLOW_MODEL_CODE_EXECUTION=False
             ):
                 with patch("llm_api.ai_service.AIService.generate_outline", return_value=mock_outline_response) as mock_outline, \

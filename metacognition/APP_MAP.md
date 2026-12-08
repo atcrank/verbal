@@ -14,7 +14,7 @@ The `metacognition` app manages autonomous agent loops, tool execution, and cogn
 * **Admin**: `admin.py`: Provides UI for modifying `CognitiveBlueprint`, `ReasoningStep`, and `ToolDefinition`.
 * **Tasks**: `tasks.py`: Contains `run_blueprint`, `task_run_blueprint_async`, `task_resume_blueprint_async`, `task_compact_conversation_state_trees`, and `task_prune_reasoning_step_variants` orchestrated asynchronously via native `verbal_tasks`. Enforces governance policy checks before graph execution.
 * **Services & Governance**: 
-  - `governance.py`: Layered tool governance policy engine (WS17). Implements host lockdown level ceilings (`AIR_GAPPED`, `RESTRICTED`, `CONTROLLED`, `DEVELOPMENT`), user/session clearance resolution, strict domain model write allowlists, tool capability classification, and blueprint compatibility evaluation.
+  - `governance.py`: Layered tool governance policy engine (WS17). Implements host lockdown level ceilings (`CHAT_ONLY`, `RESTRICTED`, `CONTROLLED`, `DEVELOPMENT`), user/session clearance resolution, strict domain model write allowlists, tool capability classification, and blueprint compatibility evaluation.
   - `middleware.py`: `ToolGovernanceMiddleware` injecting `X-Verbal-Lockdown-Level` headers into all HTTP, API, and streaming responses.
   - `context_processors.py`: `governance_context` exposing lockdown state, badge colors, and user clearance to all templates.
   - `compiler.py`: Translates database models into executable LangGraph `StateGraph` instances. Handles context stripping, dynamic focal state tree projection injection (`include_state_tree`), sub-blueprint isolation bypasses, conditional routing logic, governance prompt directive injection, and compiler-level tool filtering.

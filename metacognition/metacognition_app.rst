@@ -265,14 +265,14 @@ Verbal provides four distinct system-wide operational lockdown modes:
      - 🔒 RESTRICTED
      - **Safe Evaluation Mode**. Model code execution and external network tools are completely disabled host-wide, regardless of user clearance. Safe deterministic domain tools (e.g., RAG semantic retrieval, knowledge graph traversal and updates) remain active.
      - Completely Blocked
-   * - ``AIR_GAPPED``
-     - 🛡️ TEXT-ONLY
-     - **Forensic / Pure Reasoning Mode** (Aliases: ``TEXT_ONLY``, ``LOCKED``). All runtime tool execution is blocked. The agent operates strictly via deterministic system prompts, multi-turn dialogue, and structured JSON schemas.
+   * - ``CHAT_ONLY``
+     - 💬 CHAT-ONLY
+     - **Bare-LLM / Non-Agentic Mode**. All ``CognitiveBlueprint`` execution (including GRIPS curation and ``NightManager``) and all model-invoked tools (including model-driven RAG/DB queries and domain writes) are unconditionally blocked. Users interact via straight ``demo_ui`` chat and human-initiated drag-and-drop RAG only.
      - Completely Blocked
 
 .. important::
    **Internal Platform Architecture vs. Model Tools**:
-   The ``AIR_GAPPED`` / ``TEXT_ONLY`` mode restricts **model tool execution** (code interpreters, web requests, shell tools). It does **not** sever internal container networking required for basic platform operation (such as the web server communicating with the GPU inference server on port 8001, GROBID on port 8070, or PostgreSQL on port 5433). The platform remains fully operational while guaranteeing the LLM cannot execute tools or make outbound calls.
+   The ``CHAT_ONLY`` mode blocks all **agentic workflows and model-invoked tools** (blueprints, code interpreters, model-driven RAG queries, web requests, and runtime DB writes). It does **not** sever internal container networking required for basic platform operation (web server <-> inference server, GROBID, PostgreSQL) or human-initiated vector search and drag-and-drop context attachment in ``demo_ui``.
 
 
 How to Apply Restricted Run-Modes
@@ -285,7 +285,7 @@ Lockdown modes are set at the host environment level in your ``.env`` file (or d
 
    .. code-block:: bash
 
-       # Options: DEVELOPMENT, CONTROLLED, RESTRICTED, AIR_GAPPED (or TEXT_ONLY / LOCKED)
+       # Options: DEVELOPMENT, CONTROLLED, RESTRICTED, CHAT_ONLY
        VERBAL_LOCKDOWN_LEVEL=RESTRICTED
 
 2. **Fine-Grained Environment Clamps**:
@@ -367,7 +367,7 @@ Observability, HTTP Headers & UI Badges
   * 🧪 **DEVELOPMENT** (Emerald green pill)
   * ⚡ **CONTROLLED** (Blue pill)
   * 🔒 **RESTRICTED** (Amber pill)
-  * 🛡️ **TEXT-ONLY** / **AIR-GAPPED** (Red pill)
+  * 💬 **CHAT-ONLY** (Red pill)
 
 * **Cognitive Blueprint Compatibility Indicators**:
   The Blueprint dropdown in the Demo UI actively validates all steps of a blueprint against the active lockdown policy and user clearance via ``evaluate_blueprint_governance()``:

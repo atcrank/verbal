@@ -70,6 +70,18 @@
                     <strong style="font-family: monospace; font-size: 0.88rem; color: #f8fafc;">{{ governance.lockdown_level }}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <span style="font-weight: 500; color: #e2e8f0;">Cognitive Blueprints</span>
+                    <span class="gov-status-tag {% if governance.blueprints_allowed %}gov-status-allowed{% else %}gov-status-blocked{% endif %}">
+                        {{ governance.blueprints_display }}
+                    </span>
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <span style="font-weight: 500; color: #e2e8f0;">Model-Invoked Tools</span>
+                    <span class="gov-status-tag {% if governance.model_tools_allowed %}gov-status-allowed{% else %}gov-status-blocked{% endif %}">
+                        {{ governance.model_tools_display }}
+                    </span>
+                </div>
+                <div style="display: flex; justify-content: space-between; align-items: center;">
                     <span style="font-weight: 500; color: #e2e8f0;">Model Code Execution</span>
                     <span class="gov-status-tag {% if governance.code_execution_allowed %}gov-status-allowed{% else %}gov-status-blocked{% endif %}">
                         {{ governance.code_exec_display }}
@@ -279,7 +291,7 @@
         transform: translateY(-1px);
         filter: brightness(1.2);
     }
-    .gov-badge-airgapped {
+    .gov-badge-chatonly {
         background: rgba(239, 68, 68, 0.15);
         color: #f87171;
         border-color: rgba(239, 68, 68, 0.4);
