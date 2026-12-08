@@ -33,18 +33,24 @@ class GenerateIn(Schema):
     async_mode: bool = False
 
 
+DEFAULT_EXPERIMENT_SYSTEM_PROMPT = (
+    "You are an expert experiment architect. Your task is to design a clear and efficient "
+    "experiment design based on a user's description of what they want to find out. "
+    "Output suggested factors in a list format."
+)
+
+
 @router.post("/generate_response/")
 @ensure_csrf_cookie
 def generate_response(request, payload: GenerateIn):
-    # TODO: system prompt is supposed to appear only once and subsequent messages should not be system prompts
     conversation_id = payload.conversation_id
-    messages = []
     is_new_conversation = False
     if conversation_id:
         conversation = Conversation.objects.get(id=conversation_id)
         if conversation.user_id != request.auth.id:
             # I think I'd like to copy the conversation and allow the new user to take it over
             return JsonResponse({"error": "You are not authorized to access this conversation."})
+        effective_system_prompt = payload.system_prompt.strip() or None
     else:
         from .llamacpp_client import fallback_conversation_title
         is_new_conversation = True
@@ -52,8 +58,7 @@ def generate_response(request, payload: GenerateIn):
         conversation.title = fallback_conversation_title(payload.user_prompt)
         conversation.save()
         conversation_id = conversation.id
-        system_prompt = payload.system_prompt or "You are an expert experiment architect. Your task is to design a clear and efficient experiment design based on a user's description of what they want to find out. Output suggested factors in a list format."
-        messages.append({"role": "system", "content": system_prompt})
+        effective_system_prompt = payload.system_prompt.strip() or DEFAULT_EXPERIMENT_SYSTEM_PROMPT
 
     # Determine the parent log for the tree
     parent_log = None
@@ -94,17 +99,25 @@ def generate_response(request, payload: GenerateIn):
         except CognitiveBlueprint.DoesNotExist:
             logger.warning("Deep_Reader blueprint not found. Proceeding without RAG context.")
     
-    messages = messages + conversation.as_messages(leaf_log_id=payload.parent_log_id) + [{"role": "user", "content": payload.user_prompt + rag_text}]
+    # Reconstruct active DAG branch with exactly ONE system message at index 0
+    messages = conversation.as_messages(
+        leaf_log_id=payload.parent_log_id,
+        system_override=effective_system_prompt,
+    )
+    if not messages or messages[0].get("role") != "system":
+        messages.insert(0, {"role": "system", "content": effective_system_prompt or DEFAULT_EXPERIMENT_SYSTEM_PROMPT})
+    messages.append({"role": "user", "content": payload.user_prompt + rag_text})
     max_new_tokens = payload.max_new_tokens
-    
-    # Inject uncertainty handling into the system prompt (messages[0])
-    if messages and messages[0].get("role") == "system":
-        if payload.uncertainty_mode == 1:
-            messages[0]["content"] += "\nIf you lack information to answer confidently based on the provided context, state what you know and explicitly ask the user if they would like you to search the knowledge base for specific concepts."
-        elif payload.uncertainty_mode == 2:
-            messages[0]["content"] += "\nIf you lack information, output <SEARCH: term> to halt and query the database."
-        elif payload.uncertainty_mode == 3:
-            messages[0]["content"] += "\nDo not ask for more information. Use your best judgment and infer the answer."
+
+    # Inject uncertainty handling into the single system prompt at index 0 (without duplicating if already present)
+    uncertainty_directives = {
+        1: "If you lack information to answer confidently based on the provided context, state what you know and explicitly ask the user if they would like you to search the knowledge base for specific concepts.",
+        2: "If you lack information, output <SEARCH: term> to halt and query the database.",
+        3: "Do not ask for more information. Use your best judgment and infer the answer.",
+    }
+    directive = uncertainty_directives.get(payload.uncertainty_mode)
+    if directive and directive not in messages[0]["content"]:
+        messages[0]["content"] += f"\n{directive}"
     
     input_tokens = service_registry.ai_service.count_conversation_tokens(messages)
     logger.info(" ".join([str(x) for x in ['Token Count:', input_tokens]]))
