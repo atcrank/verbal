@@ -654,7 +654,9 @@ def _make_action_node(step: ReasoningStep, root_mapping: Dict[int, int]):
 
         # WS17: Inject Governance Context Directive
         gov_directive = f"\n\n[SYSTEM GOVERNANCE DIRECTIVE]\nActive Lockdown Mode: {lockdown_level}."
-        if lockdown_level in ("AIR_GAPPED", "RESTRICTED"):
+        if lockdown_level == "CHAT_ONLY":
+            gov_directive += " All agentic workflows and model-invoked tools (including code execution and automated search) are disabled by host policy. Respond in direct conversation only."
+        elif lockdown_level == "RESTRICTED":
             gov_directive += " Model-written code execution and external network tools are disabled by host policy. Answer requests using deterministic reasoning and available domain tools."
         elif lockdown_level == "CONTROLLED":
             gov_directive += " Model code execution is restricted to authorized operators."

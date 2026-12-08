@@ -130,9 +130,16 @@ def build_model_self_awareness_directive(
             "be transparent about assumptions and arithmetic or character-counting uncertainty."
         )
 
-    if level_upper in ("AIR_GAPPED", "RESTRICTED"):
+    if level_upper == "CHAT_ONLY":
         lines.append(
-            f"Host restriction level is {level_upper}: code execution and external network tools are disabled "
+            "Host restriction level is CHAT_ONLY: all agentic workflows and model-invoked tools "
+            "(including code execution, database writes, and automated search) are disabled by policy—"
+            "respond in direct conversation using only the context the user has provided, and note "
+            "any calculation or lookup limitations transparently."
+        )
+    elif level_upper == "RESTRICTED":
+        lines.append(
+            "Host restriction level is RESTRICTED: code execution and external network tools are disabled "
             "by policy—even when writing a Python script would normally be the safest approach, do not claim "
             "to run code; reason transparently and note the limitation."
         )

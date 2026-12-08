@@ -6,7 +6,7 @@ Why This Pattern Matters
 Asking a small local model to design a multi-phase pilot study in a single free-form pass
 causes two predictable failures: either it produces shallow bullet lists, or it hits token
 limits mid-table before finishing the final phase. And in locked-down deployments
-(``AIR_GAPPED`` or ``RESTRICTED``), code-execution tools are unavailable.
+(``RESTRICTED``), code-execution tools are unavailable.
 
 The **StrategicPlan** blueprint uses **zero external tools** and instead leans on Reason's
 **Conversation State Tree** (working memory) and **model-led iteration**:

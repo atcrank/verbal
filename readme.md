@@ -175,14 +175,14 @@ Reason enforces a 3-tier security governance architecture to restrict autonomous
 | `DEVELOPMENT` | 🧪 DEVELOPMENT | Allowed | Active | All tools active; self-modification allowed for AI development. |
 | `CONTROLLED` | ⚡ CONTROLLED | Clearance-Gated | Blocked | Meta-tools blocked. Code execution requires `TRUSTED` or `ADMIN` clearance. Base domain model writes allowlisted. |
 | `RESTRICTED` | 🔒 RESTRICTED | Blocked | Blocked | Model code execution and outbound network tools blocked host-wide. Deterministic domain tools (RAG search, Grips ontology) active. |
-| `TEXT_ONLY`<br>*(Alias: `LOCKED`)* | 🛡️ TEXT-ONLY | Blocked | Blocked | All model tools blocked. Operates purely through structured reasoning and JSON schemas without external or code tools. Internal platform plumbing remains fully operational. |
+| `CHAT_ONLY` | 💬 CHAT-ONLY | Blocked | Blocked | All `CognitiveBlueprint` execution and all model-invoked tools (including model-driven RAG/DB queries) unconditionally blocked. Straight `demo_ui` chat and human-initiated drag-and-drop RAG only. |
 
 ### Applying Restricted Run-Modes in `.env`
 
 To set the host-level lockdown mode, edit your `.env` file:
 
 ```bash
-# Options: DEVELOPMENT | CONTROLLED | RESTRICTED | TEXT_ONLY (or LOCKED)
+# Options: DEVELOPMENT | CONTROLLED | RESTRICTED | CHAT_ONLY
 VERBAL_LOCKDOWN_LEVEL=RESTRICTED
 
 # Fine-grained master clamps:

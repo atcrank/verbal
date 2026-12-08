@@ -42,7 +42,7 @@
 * [2026-12-02] [UI/Epistemology/Grips] WS50: Grips Wiki Source Provenance, Relational Scope Statements, Epistemic Grounding Inspector, Unified Connections, and Explorer Sidebar (Status: completed) -> [../ws50_wiki_provenance_connections_grounding_and_sidebar.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws50_wiki_provenance_connections_grounding_and_sidebar.md)
 * [2026-12-03] [Bug/UI/Benchmarking] WS51: Benchmarking Studio Model Discovery, Runtime Switching, Authentic Scoring, Atomic Standard Candle, and Synthetic Scenario Hardening (Status: completed) -> [../ws51_benchmarking_models_scoring_and_generators.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws51_benchmarking_models_scoring_and_generators.md)
 * [2026-12-03] [Bug/Inference/Host RAM] WS52: Safetensors `pread` Streaming for Large Checkpoint Loading (Gemma 4 12B `mmap` ENOMEM) (Status: completed) -> [../ws52_safetensors_pread_large_checkpoint_loading.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws52_safetensors_pread_large_checkpoint_loading.md)
-* [2026-12-07] [Security/Feature] Retire `AIR_GAPPED` label and add genuine Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: pending) -> [20261207_lockdown_levels_and_bare_llm_mode.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
+* [2026-12-07] [Security/Feature] Retire `AIR_GAPPED` label and add genuine Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: completed) -> [20261207_lockdown_levels_and_bare_llm_mode.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
 
 
 

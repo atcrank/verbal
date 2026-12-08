@@ -350,28 +350,45 @@ SANDBOX_URL = "http://127.0.0.1:8002/execute"   # if django were dockerised, use
 # ------------------------------------------------------------------------
 # TOOL GOVERNANCE & LOCKDOWN CONFIGURATION (WS17)
 # ------------------------------------------------------------------------
-# Available levels: 'DEVELOPMENT' (default for dev), 'CONTROLLED', 'RESTRICTED', 'AIR_GAPPED' (or 'TEXT_ONLY' / 'LOCKED')
+# Available levels: 'DEVELOPMENT' (default for dev), 'CONTROLLED', 'RESTRICTED', 'CHAT_ONLY'
+VALID_LOCKDOWN_LEVELS = ("CHAT_ONLY", "RESTRICTED", "CONTROLLED", "DEVELOPMENT")
 raw_lockdown = os.environ.get("VERBAL_LOCKDOWN_LEVEL", "DEVELOPMENT").upper().strip()
-if raw_lockdown in ("TEXT_ONLY", "TEXT-ONLY", "LOCKED"):
-    VERBAL_LOCKDOWN_LEVEL = "AIR_GAPPED"
+if raw_lockdown not in VALID_LOCKDOWN_LEVELS:
+    import warnings
+    warnings.warn(
+        f"Invalid or retired VERBAL_LOCKDOWN_LEVEL={raw_lockdown!r}; failing closed to 'CHAT_ONLY'. "
+        f"Valid levels: {', '.join(VALID_LOCKDOWN_LEVELS)}.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    VERBAL_LOCKDOWN_LEVEL = "CHAT_ONLY"
 else:
     VERBAL_LOCKDOWN_LEVEL = raw_lockdown
 
-# Granular override clamps (default intelligently from the lockdown level preset)
-if "ALLOW_MODEL_CODE_EXECUTION" in os.environ:
-    ALLOW_MODEL_CODE_EXECUTION = os.environ["ALLOW_MODEL_CODE_EXECUTION"].lower() in ("true", "1")
-else:
-    ALLOW_MODEL_CODE_EXECUTION = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT", "CONTROLLED")
+# Unconditional agentic/tool clamps for CHAT_ONLY (straight chat + human-initiated RAG only)
+ALLOW_METACOGNITION_BLUEPRINTS = VERBAL_LOCKDOWN_LEVEL != "CHAT_ONLY"
+ALLOW_MODEL_TOOLS = VERBAL_LOCKDOWN_LEVEL != "CHAT_ONLY"
 
-if "ALLOW_TOOL_NETWORK_ACCESS" in os.environ:
-    ALLOW_TOOL_NETWORK_ACCESS = os.environ["ALLOW_TOOL_NETWORK_ACCESS"].lower() in ("true", "1")
+# Granular override clamps (default intelligently from the lockdown level preset; always False in CHAT_ONLY)
+if VERBAL_LOCKDOWN_LEVEL == "CHAT_ONLY":
+    ALLOW_MODEL_CODE_EXECUTION = False
+    ALLOW_TOOL_NETWORK_ACCESS = False
+    ALLOW_AGENT_SELF_MODIFICATION = False
 else:
-    ALLOW_TOOL_NETWORK_ACCESS = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT",)
+    if "ALLOW_MODEL_CODE_EXECUTION" in os.environ:
+        ALLOW_MODEL_CODE_EXECUTION = os.environ["ALLOW_MODEL_CODE_EXECUTION"].lower() in ("true", "1")
+    else:
+        ALLOW_MODEL_CODE_EXECUTION = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT", "CONTROLLED")
 
-if "ALLOW_AGENT_SELF_MODIFICATION" in os.environ:
-    ALLOW_AGENT_SELF_MODIFICATION = os.environ["ALLOW_AGENT_SELF_MODIFICATION"].lower() in ("true", "1")
-else:
-    ALLOW_AGENT_SELF_MODIFICATION = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT",)
+    if "ALLOW_TOOL_NETWORK_ACCESS" in os.environ:
+        ALLOW_TOOL_NETWORK_ACCESS = os.environ["ALLOW_TOOL_NETWORK_ACCESS"].lower() in ("true", "1")
+    else:
+        ALLOW_TOOL_NETWORK_ACCESS = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT",)
+
+    if "ALLOW_AGENT_SELF_MODIFICATION" in os.environ:
+        ALLOW_AGENT_SELF_MODIFICATION = os.environ["ALLOW_AGENT_SELF_MODIFICATION"].lower() in ("true", "1")
+    else:
+        ALLOW_AGENT_SELF_MODIFICATION = VERBAL_LOCKDOWN_LEVEL in ("DEVELOPMENT",)
 
 REASON_LOG_DIR = os.environ.get("REASON_LOG_DIR", "/srv/reason/logs")
 

@@ -26,4 +26,4 @@ Design & cleanup feature (discussion + implementation in a future workstream):
 `metacognition`, `governance`, `demo_ui`, `settings`, `security`, `feature`, `cleanup`
 
 ## Status
-pending
+completed

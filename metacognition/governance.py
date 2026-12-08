@@ -18,10 +18,13 @@ logger = logging.getLogger(__name__)
 
 
 class LockdownLevel(StrEnum):
-    AIR_GAPPED = "AIR_GAPPED"
+    CHAT_ONLY = "CHAT_ONLY"
     RESTRICTED = "RESTRICTED"
     CONTROLLED = "CONTROLLED"
     DEVELOPMENT = "DEVELOPMENT"
+
+
+VALID_LOCKDOWN_LEVELS: frozenset[str] = frozenset(level.value for level in LockdownLevel)
 
 
 class ToolCapability(StrEnum):
@@ -75,6 +78,11 @@ def is_capability_clamped_by_host(capability: str) -> tuple[bool, str]:
     Returns (is_clamped, reason).
     """
     lockdown_level = get_lockdown_level()
+    if lockdown_level == LockdownLevel.CHAT_ONLY:
+        return (
+            True,
+            "All model-invoked tools and agentic capabilities are disabled in CHAT_ONLY mode.",
+        )
     if capability == ToolCapability.CODE_EXECUTION:
         if not getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False):
             return (
@@ -100,6 +108,9 @@ def is_schema_action_permitted(
     Evaluates whether a ResponseSchema / SCHEMA_ACTION_HANDLERS target is permitted
     under the active 3-tier governance policy.
     """
+    if is_chat_only_mode():
+        return (False, f"Schema '{schema_name}': Blocked in CHAT_ONLY mode (all agentic workflows are disabled).")
+
     req = SCHEMA_GOVERNANCE_REQUIREMENTS.get(schema_name)
     if not req:
         return (True, "Permitted")
@@ -134,12 +145,26 @@ def get_allowed_write_models() -> frozenset[str]:
 
 
 def get_lockdown_level() -> str:
-    """Returns the active system lockdown level from Django settings."""
+    """
+    Returns the active system lockdown level from Django settings.
+    Fails closed to CHAT_ONLY (with an error log) if an invalid or retired level
+    (such as legacy AIR_GAPPED/TEXT_ONLY/LOCKED) is configured.
+    """
     raw_level = getattr(settings, "VERBAL_LOCKDOWN_LEVEL", LockdownLevel.DEVELOPMENT)
     normalized = str(raw_level).upper().strip()
-    if normalized in ("TEXT_ONLY", "TEXT-ONLY", "LOCKED"):
-        return LockdownLevel.AIR_GAPPED
+    if normalized not in VALID_LOCKDOWN_LEVELS:
+        logger.error(
+            "Invalid or retired VERBAL_LOCKDOWN_LEVEL=%r; failing closed to CHAT_ONLY. Valid levels: %s",
+            raw_level,
+            sorted(VALID_LOCKDOWN_LEVELS),
+        )
+        return LockdownLevel.CHAT_ONLY
     return normalized
+
+
+def is_chat_only_mode() -> bool:
+    """Returns True when the host is locked to straight chat + human-initiated RAG only."""
+    return get_lockdown_level() == LockdownLevel.CHAT_ONLY
 
 
 def get_user_clearance(user: Optional[User]) -> str:
@@ -181,6 +206,13 @@ def is_tool_permitted(tool, user: Optional[User] = None) -> tuple[bool, str]:
     required_clearance = getattr(tool, "required_clearance", ClearanceLevel.STANDARD)
     is_active = getattr(tool, "is_active", True)
 
+    # 0. CHAT_ONLY unconditional block: no model-invoked tools (including READ_ONLY / RAG)
+    if lockdown_level == LockdownLevel.CHAT_ONLY:
+        return (
+            False,
+            f"Tool '{tool_name}' is blocked in CHAT_ONLY mode (all model-invoked tools are disabled by host policy).",
+        )
+
     # 1. Tier 1 Environment Clamps (Immutable ceiling)
     if capability == ToolCapability.CODE_EXECUTION:
         allow_code_exec = getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False)
@@ -221,6 +253,12 @@ def check_model_write_allowed(app_label: str, model_name: str) -> tuple[bool, st
     Validates whether a target Django model is permitted to be written or modified
     by runtime LLM tools.
     """
+    if is_chat_only_mode():
+        return (
+            False,
+            "Security violation: Runtime model writes are disabled in CHAT_ONLY mode.",
+        )
+
     canonical_name = f"{app_label.lower().strip()}.{model_name.lower().strip()}"
     allowed_models = get_allowed_write_models()
     if canonical_name in allowed_models:
@@ -240,22 +278,17 @@ def get_governance_summary(user: Optional[User] = None) -> dict:
     """
     level = get_lockdown_level()
     user_clearance = get_user_clearance(user)
-    allow_code = getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False)
-    allow_net = getattr(settings, "ALLOW_TOOL_NETWORK_ACCESS", False)
-    allow_self_mod = getattr(settings, "ALLOW_AGENT_SELF_MODIFICATION", False)
+    is_chat_only = level == LockdownLevel.CHAT_ONLY
+    allow_code = False if is_chat_only else getattr(settings, "ALLOW_MODEL_CODE_EXECUTION", False)
+    allow_net = False if is_chat_only else getattr(settings, "ALLOW_TOOL_NETWORK_ACCESS", False)
+    allow_self_mod = False if is_chat_only else getattr(settings, "ALLOW_AGENT_SELF_MODIFICATION", False)
+    allow_blueprints = not is_chat_only
+    allow_model_tools = not is_chat_only
 
-    raw_setting = getattr(settings, "VERBAL_LOCKDOWN_LEVEL", LockdownLevel.DEVELOPMENT)
-    raw_upper = str(raw_setting).upper().strip()
-
-    if level == LockdownLevel.AIR_GAPPED:
-        if raw_upper in ("TEXT_ONLY", "TEXT-ONLY"):
-            badge_label = "TEXT-ONLY"
-        elif raw_upper == "LOCKED":
-            badge_label = "LOCKED"
-        else:
-            badge_label = "AIR-GAPPED"
-        badge_icon = "🛡️"
-        color_class = "gov-badge-airgapped"
+    if is_chat_only:
+        badge_label = "CHAT-ONLY"
+        badge_icon = "💬"
+        color_class = "gov-badge-chatonly"
         bg_style = "background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35);"
     elif level == LockdownLevel.RESTRICTED:
         badge_label = "RESTRICTED"
@@ -279,6 +312,10 @@ def get_governance_summary(user: Optional[User] = None) -> dict:
         "badge_icon": badge_icon,
         "color_class": color_class,
         "bg_style": bg_style,
+        "blueprints_allowed": allow_blueprints,
+        "blueprints_display": "ACTIVE" if allow_blueprints else "BLOCKED (CHAT-ONLY)",
+        "model_tools_allowed": allow_model_tools,
+        "model_tools_display": "ACTIVE" if allow_model_tools else "BLOCKED (CHAT-ONLY)",
         "code_execution_allowed": allow_code,
         "code_exec_display": "ALLOWED" if allow_code else "BLOCKED (Ceiling)",
         "network_allowed": allow_net,
@@ -305,6 +342,22 @@ def evaluate_blueprint_governance(blueprint, user: Optional[User] = None) -> dic
             - permitted_tools: list[str] of tool names that are permitted
     """
     lockdown_level = get_lockdown_level()
+    if lockdown_level == LockdownLevel.CHAT_ONLY:
+        steps = list(blueprint.steps.filter(is_active=True)) or list(blueprint.steps.all())
+        blocked_names = sorted({t.name for s in steps for t in s.available_tools.all()})
+        return {
+            "status": "LOCKED",
+            "is_locked": True,
+            "is_degraded": False,
+            "badge_text": "🔒 Locked",
+            "tooltip": (
+                "Locked: All CognitiveBlueprints and agentic workflows are disabled in CHAT_ONLY mode "
+                "(straight chat and human-initiated drag-and-drop RAG only)."
+            ),
+            "blocked_tools": blocked_names,
+            "permitted_tools": [],
+        }
+
     steps = list(blueprint.steps.filter(is_active=True))
     if not steps:
         steps = list(blueprint.steps.all())
