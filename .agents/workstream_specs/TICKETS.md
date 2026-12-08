@@ -1,12 +1,12 @@
 # Project Tickets
 
-- [ ] [Improvement] Investigate workspace janitor and reuse empty workspaces (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260731_janitor_cleanup.md)
+- [x] [Improvement] Investigate workspace janitor and reuse empty workspaces (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260731_janitor_cleanup.md)
   *Summary*: The workspace janitor function reports deleting folders but leaves many behind. The doctrials should be updated to re-use empty workspaces instead of accumulating folders.
 
 - [ ] [Feature] LoRA Affordances (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
   *Summary*: Implement workflows for creating training data, executing dimensioned LoRA training, and dynamically loading the trained adapters into the target LLM.
 
-- [ ] [Feature] Demo UI Doctests (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
+- [x] [Feature] Demo UI Doctests (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
   *Summary*: Set up and execute Playwright-driven doctests to automate testing of the Demo UI and capture animated screenshots of the features.
 
 - [ ] [Bug/Improvement] LLM API Message Roles (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260804_unfinished_tasks.md)
@@ -33,40 +33,40 @@
 - [x] [Feature] Model Admin and System Tokenizer UI (Status: done) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260812_model_admin_tokenizer.md)
   *Summary*: Implement "Look at local HuggingFace cache" functionality in LocalAIModel. Add controls to explicitly download/hold/remove cached models, handle progress bars via tqdm interceptors, and show disk usage. Refactor SystemConfiguration.system_tokenizer_id to be a relational field pointing to LocalAIModel.
 
-- [ ] [Feature] Work Organisation & Assisted Experiment Whiteboard (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260817_work_organisation_whiteboard_spec.md)
+- [x] [Feature] Work Organisation & Assisted Experiment Whiteboard (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260817_work_organisation_whiteboard_spec.md)
   *Summary*: Build Project, Workshop, WorkshopSession hierarchy with Django Group scoping, 4 anonymity/access modes, real-time Datastar SSE state sync, whiteboard card/cluster storage, and LLM idea clustering & causal factor extraction endpoints.
 
-- [ ] [Feature/Architecture] Migration from Celery / Redis to Native Django Tasks (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260831_django_tasks_migration.md)
+- [x] [Feature/Architecture] Migration from Celery / Redis to Native Django Tasks (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260831_django_tasks_migration.md)
   *Summary*: Migrate background task execution and periodic scheduling from Celery, Celery Beat, and Redis to Django 6.0's native django.tasks module with a PostgreSQL database backend. Eliminates the Redis container dependency and consolidates state in Postgres.
 
 - [ ] [Review/Audit] Convene Multi-Model Comprehensive Review (Status: in-progress) -> [MULTI_MODEL_REVIEW_GUIDELINES.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/MULTI_MODEL_REVIEW_GUIDELINES.md)
   *Summary*: Convene a multi-model evaluation of Reason across 5 pillars (sociotechnical physics simulation value proposition, code quality & async integration, empirical test coverage vs. number-padding, documentation & doctest trials, and growth paths/blockers). Participating agents produce candidate specs in `.agents/workstream_specs/`.
 
-- [ ] [Security/Architecture] Layered Tool Governance & Lockdown Levels (Status: pending) -> [ws17_layered_tool_governance.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws17_layered_tool_governance.md)
+- [x] [Security/Architecture] Layered Tool Governance & Lockdown Levels (Status: completed) -> [archive/ws17_layered_tool_governance.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws17_layered_tool_governance.md)
   *Summary*: Implement a 3-tier defense-in-depth governance model for model tools (Tier 1 .env/settings ceiling, Tier 2 database registry & RBAC, Tier 3 user clearance) with zero-trust compiler/executor enforcement, write_django_model allowlisting, UI lockdown header badge, and visual blueprint compatibility indicators.
 
-- [ ] [Bug/Performance] Prevent Uncommanded Hugging Face Polling & Unintended Lazy Service Reloads in Views (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260929_uncommanded_reloads_and_hf_polling.md)
+- [x] [Bug/Performance] Prevent Uncommanded Hugging Face Polling & Unintended Lazy Service Reloads in Views (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20260929_uncommanded_reloads_and_hf_polling.md)
   *Summary*: Audit all views and API endpoints to ensure informational UI routes query relational state rather than triggering `service_registry.ai_service` lazy container reloads. Enforce `local_files_only=True` / offline Hugging Face resolution so external network polling never occurs without explicit user command in Model Admin.
 
-- [ ] [Deployment/Resilience] Deployment Hardening & Cognitive Execution Lifecycle (Status: in-progress) -> [ws20_deployment_hardening_and_execution_lifecycle.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws20_deployment_hardening_and_execution_lifecycle.md)
+- [x] [Deployment/Resilience] Deployment Hardening & Cognitive Execution Lifecycle (Status: completed) -> [archive/ws20_deployment_hardening_and_execution_lifecycle.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws20_deployment_hardening_and_execution_lifecycle.md)
   *Summary*: Resolve 11 operational items from multi-instance deployment testing: normalize sandbox Docker base image, add fail-fast sandbox error pathway, populate PromptResponseLog blueprint and parent_log ForeignKeys, update conversation titles from macro_objective, purge redundant TASK_COMPLETE tool, ensure synchronous SSE streaming, and add UI active model indicators and KaTeX math rendering.
 
 - [ ] [Architecture/Discussion] Dynamic Heterogeneous Hardware Allocation & Multi-PC Task Routing (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261026_dynamic_heterogeneous_hardware_allocation.md)
   *Summary*: Deep grill-me architecture session to design dynamic multi-node capability advertisement, transient node failover, and hardware-aware task routing across fluctuating home network machines (e.g., 16GB VRAM laptop, 1660 Ti, and multi-core high-RAM CPU workstation).
 
-- [ ] [Feature/Inference] WS21: Native llama.cpp CPU-First Inference Support & GGUF Integration (Status: completed) -> [ws21_native_llamacpp_inference_support.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws21_native_llamacpp_inference_support.md)
+- [x] [Feature/Inference] WS21: Native llama.cpp CPU-First Inference Support & GGUF Integration (Status: completed) -> [archive/ws21_native_llamacpp_inference_support.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws21_native_llamacpp_inference_support.md)
   *Summary*: Implement first-class support for llama.cpp as a dedicated CPU-first hosting backend in llm_api. Adds LLAMACPP hosting backend choice, GGUF quantization formats, client routing, CPU hardware inspection & thread advisor, and Docker/systemd deployment templates.
 
-- [ ] [Operations/Resilience] WS22: Service Logging Accessibility, Traceback Visibility & Dual Output Architecture (Status: completed) -> [ws22_service_logging_accessibility.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws22_service_logging_accessibility.md)
+- [x] [Operations/Resilience] WS22: Service Logging Accessibility, Traceback Visibility & Dual Output Architecture (Status: completed) -> [archive/ws22_service_logging_accessibility.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws22_service_logging_accessibility.md)
   *Summary*: Eliminate restart churn obscuring Python tracebacks, set PYTHONUNBUFFERED=1, configure systemd restart rate limiting, add RotatingFileHandler dual logging to /srv/reason/logs/ (and /var/log/reason symlink), and implement first-class `fab logs` CLI tooling.
 
-- [x] [Operations/RAG] WS23: Configurable RAG Embedding Model & Offline Path Resolution (Status: completed) -> [ws23_configurable_rag_embeddings.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws23_configurable_rag_embeddings.md)
+- [x] [Operations/RAG] WS23: Configurable RAG Embedding Model & Offline Path Resolution (Status: completed) -> [archive/ws23_configurable_rag_embeddings.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws23_configurable_rag_embeddings.md)
   *Summary*: Decouple RAGService and semantic diversity metrics from hardcoded all-MiniLM-L6-v2. Introduce REASON_EMBEDDING_MODEL and settings.EMBEDDING_MODEL_NAME defaulting to sentence-transformers/all-MiniLM-L6-v2, support offline local directory loading with local_files_only=True, and propagate environment directives into Fabric deployment templates while preserving the 384-dimensional pgvector schema.
 
-- [ ] [Architecture/Harness] WS27: Metacognition Architecture, Output Contract & Transcript Isolation (Status: in-progress) -> [ws27_metacognition_harness_architecture.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws27_metacognition_harness_architecture.md)
+- [x] [Architecture/Harness] WS27: Metacognition Architecture, Output Contract & Transcript Isolation (Status: completed) -> [archive/ws27_metacognition_harness_architecture.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws27_metacognition_harness_architecture.md)
   *Summary*: Resolve blueprint response corruption and transcript pollution across the metacognition execution harness. Establish explicit `output_kind` and `final_output` contracts, decouple public conversation turns (`TURN`) from intermediate execution traces (`TRACE`), fix UUID leaf lookups in `as_messages()`, prevent evaluation judge output hijacking, and restrict chat dropdown to user-facing answer blueprints.
 
-- [x] [Operations/Diagnostics] WS30: Offline Restart Resilience & SystemConfiguration Admin Diagnostics (Status: completed) -> [ws30_offline_restart_resilience_and_admin_diagnostics.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws30_offline_restart_resilience_and_admin_diagnostics.md)
+- [x] [Operations/Diagnostics] WS30: Offline Restart Resilience & SystemConfiguration Admin Diagnostics (Status: completed) -> [archive/ws30_offline_restart_resilience_and_admin_diagnostics.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws30_offline_restart_resilience_and_admin_diagnostics.md)
   *Summary*: Prevent Docker and Hugging Face update checks or rebuilds during systemctl restarts and runtime startup (using `--no-build --pull never` and cache-first `local_files_only=True` resolution across RAG, embeddings, modality detection, and AI tokenization), while exposing clear inline availability status and Admin save warnings on `SystemConfiguration` without blocking database preference saves.
 
 - [x] [Testing/Doctests] WS31: E2E Test & Doctest Alignment with Current Harness Architecture (Status: completed) -> [archive/ws31_e2e_and_doctest_alignment.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws31_e2e_and_doctest_alignment.md)
@@ -75,7 +75,7 @@
 - [x] [Testing/Trials/Models] WS32: Trials Scientific Rigor, Honest Reporting & Gemma 4 Migration (Status: completed) -> [archive/ws32_trials_rigor_and_harness_cleanup.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/archive/ws32_trials_rigor_and_harness_cleanup.md)
   *Summary*: Full repository purge of Gemma 2 in favor of Gemma 4 E2B (`google/gemma-4-E2B-it`); complete removal of `TASK_COMPLETE` in favor of semantic evaluation node judgments; honest assertion reporting with independent post-trial review conversations in `metacognition/trial_review.py`; multimodal list formatting; and sub-blueprint error propagation.
 
-- [ ] [Launch/Hardening] WS33: Launch Hardening, Architectural Codification & Hygiene (Status: in-progress) -> [ws33_launch_hardening_and_architectural_codification.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws33_launch_hardening_and_architectural_codification.md)
+- [x] [Launch/Hardening] WS33: Launch Hardening, Architectural Codification & Hygiene (Status: completed) -> [ws33_launch_hardening_and_architectural_codification.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws33_launch_hardening_and_architectural_codification.md)
   *Summary*: Codify enduring architectural invariants in notes and agent skills; purge legacy CeleryStatus; reconcile llm_api and sandbox_manager migrations; untrack documentation/build/ from git; consolidate multimodal checking; add model pre-warming in Fabric health-check; create local pre_push_check.sh; and archive historical workstream specs.
 
 - [x] [Security/Feature] Retire `AIR_GAPPED` label and add Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
