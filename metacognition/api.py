@@ -202,6 +202,15 @@ def _is_blueprint_task_unclaimed_ready(run_id: str) -> bool:
         return False
 
 
+def _scoped_id(base: str, run_id: str) -> str:
+    return f"{base}-{run_id}" if run_id else base
+
+
+def _stream_signal_key(run_id: str) -> str:
+    import re
+    return f"isStreaming_{re.sub(r'[^a-zA-Z0-9_]', '_', str(run_id))}" if run_id else "isStreaming"
+
+
 def _render_blueprint_completed_frames(
     final_resp: str,
     log_id: typing.Optional[str],
@@ -211,30 +220,36 @@ def _render_blueprint_completed_frames(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     route_to: str | None = None,
+    run_id: str = "",
 ) -> list[str]:
     from .visualizer import render_blueprint_visualizer_html
+
+    final_id = _scoped_id("blueprint-final-response", run_id)
+    status_id = _scoped_id("blueprint-status", run_id)
+    viz_id = _scoped_id("blueprint-visualizer", run_id)
+    sig_key = _stream_signal_key(run_id)
 
     html = (
         markdown.markdown(final_resp, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists'])
         if markdown
         else final_resp
     )
-    frag = f"""<div id="blueprint-final-response" class="response-content">
+    frag = f"""<div id="{final_id}" class="response-content">
                     <div class="markdown-body">{html}</div>
                 </div>"""
     awaiting_reply = route_to == "USER_INPUT_REQUIRED"
     if awaiting_reply:
         status_frag = (
-            """<div id="blueprint-status" class="agent-step" """
+            f"""<div id="{status_id}" class="agent-step" """
             """style="font-size: 0.78rem; color: var(--text-muted); padding: 4px 8px;">"""
             """💬 Awaiting your reply</div>"""
         )
     else:
-        status_frag = """<div id="blueprint-status" class="agent-step completed" style="display: none;"></div>"""
+        status_frag = f"""<div id="{status_id}" class="agent-step completed" style="display: none;"></div>"""
 
     frames = [
-        DatastarSSE.patch_elements(frag, selector="#blueprint-final-response", mode="morph"),
-        DatastarSSE.patch_elements(status_frag, selector="#blueprint-status", mode="morph"),
+        DatastarSSE.patch_elements(frag, selector=f"#{final_id}", mode="morph"),
+        DatastarSSE.patch_elements(status_frag, selector=f"#{status_id}", mode="morph"),
     ]
     if target_bp:
         viz_html = render_blueprint_visualizer_html(
@@ -242,9 +257,10 @@ def _render_blueprint_completed_frames(
             completed_steps=completed_step_names,
             active_step=None,
             failed_steps=failed_step_names,
+            element_id=viz_id,
         )
         if viz_html:
-            frames.append(DatastarSSE.patch_elements(viz_html, selector="#blueprint-visualizer", mode="morph"))
+            frames.append(DatastarSSE.patch_elements(viz_html, selector=f"#{viz_id}", mode="morph"))
 
     if log_id and output_tokens is not None:
         out_frag = f'<span id="token-out-{log_id}" style="color: var(--text-main); font-weight: 600;">{output_tokens}</span>'
@@ -253,12 +269,12 @@ def _render_blueprint_completed_frames(
         in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{input_tokens}</span>'
         frames.append(DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph"))
 
-    frames.append(
-        DatastarSSE.patch_signals({
-            "isStreaming": False,
-            "status": "awaiting_input" if awaiting_reply else "completed",
-        })
-    )
+    signals = {
+        "isStreaming": False,
+        "status": "awaiting_input" if awaiting_reply else "completed",
+    }
+    signals[sig_key] = False
+    frames.append(DatastarSSE.patch_signals(signals))
     return frames
 
 
@@ -276,15 +292,22 @@ def _render_blueprint_event_frames(
     """
     from .visualizer import render_blueprint_visualizer_html
 
+    status_id = _scoped_id("blueprint-status", run_id)
+    viz_id = _scoped_id("blueprint-visualizer", run_id)
+    approval_id = _scoped_id("tool-approval-container", run_id)
+    monologue_id = _scoped_id("monologue-stream", run_id)
+    summary_id = _scoped_id("thinking-trace-summary", run_id)
+    sig_key = _stream_signal_key(run_id)
+
     frames: list[str] = []
     if event_type == "step_started":
         step_name = payload.get("step_name", "")
         step_count = payload.get("step_count", 0)
-        frag = f"""<div id="blueprint-status" class="agent-step active">
+        frag = f"""<div id="{status_id}" class="agent-step active">
                     <span class="badge">Step {step_count}</span>
                     <strong>Executing: {step_name}</strong>
                 </div>"""
-        frames.append(DatastarSSE.patch_elements(frag, selector="#blueprint-status", mode="morph"))
+        frames.append(DatastarSSE.patch_elements(frag, selector=f"#{status_id}", mode="morph"))
         frames.append(DatastarSSE.patch_signals({"currentStep": step_name, "stepCount": step_count}))
         if target_bp:
             viz_html = render_blueprint_visualizer_html(
@@ -292,9 +315,10 @@ def _render_blueprint_event_frames(
                 completed_steps=completed_step_names,
                 active_step=step_name,
                 failed_steps=failed_step_names,
+                element_id=viz_id,
             )
             if viz_html:
-                frames.append(DatastarSSE.patch_elements(viz_html, selector="#blueprint-visualizer", mode="morph"))
+                frames.append(DatastarSSE.patch_elements(viz_html, selector=f"#{viz_id}", mode="morph"))
         return frames, False
 
     if event_type == "approval_required":
@@ -303,7 +327,7 @@ def _render_blueprint_event_frames(
         tool_desc = payload.get("tool_description", "")
         thread_id = payload.get("thread_id", "")
         step_id = payload.get("step_id", 0)
-        card_html = f"""<div id="tool-approval-card" class="approval-card pending">
+        card_html = f"""<div id="tool-approval-card-{run_id}" class="approval-card pending">
                     <h4>⚠️ Approval Required for Tool: <code>{tool_name}</code></h4>
                     <p>{tool_desc}</p>
                     <pre><code>{json.dumps(tool_args, indent=2)}</code></pre>
@@ -312,7 +336,7 @@ def _render_blueprint_event_frames(
                         <button data-on-click="@post('/api/meta/cancel_blueprint/', {{run_id: '{run_id}'}})" class="btn-cancel">Cancel Run</button>
                     </div>
                 </div>"""
-        frames.append(DatastarSSE.patch_elements(card_html, selector="#tool-approval-container", mode="morph"))
+        frames.append(DatastarSSE.patch_elements(card_html, selector=f"#{approval_id}", mode="morph"))
         frames.append(DatastarSSE.patch_signals({"requiresApproval": True, "pendingTool": tool_name}))
         return frames, False
 
@@ -335,28 +359,32 @@ def _render_blueprint_event_frames(
                     </div>
                     <div class="thinking-step-body">{out_html}</div>
                 </div>"""
-        frames.append(DatastarSSE.patch_elements(frag, selector="#monologue-stream", mode="append"))
-        summary_frag = f"""<summary class="thinking-trace-summary" id="thinking-trace-summary">💭 Thinking Trace ({step_num} step{'s' if step_num != 1 else ''})</summary>"""
-        frames.append(DatastarSSE.patch_elements(summary_frag, selector="#thinking-trace-summary", mode="morph"))
+        frames.append(DatastarSSE.patch_elements(frag, selector=f"#{monologue_id}", mode="append"))
+        summary_frag = f"""<summary class="thinking-trace-summary" id="{summary_id}">💭 Thinking Trace ({step_num} step{'s' if step_num != 1 else ''})</summary>"""
+        frames.append(DatastarSSE.patch_elements(summary_frag, selector=f"#{summary_id}", mode="morph"))
         return frames, False
 
     if event_type == "cancelled":
-        frag = """<div id="blueprint-status" class="agent-step cancelled">
+        frag = f"""<div id="{status_id}" class="agent-step cancelled">
                     <span class="badge badge-cancelled">Cancelled</span>
                     <strong>Execution halted by user.</strong>
                 </div>"""
-        frames.append(DatastarSSE.patch_elements(frag, selector="#blueprint-status", mode="morph"))
-        frames.append(DatastarSSE.patch_signals({"isStreaming": False, "status": "cancelled"}))
+        frames.append(DatastarSSE.patch_elements(frag, selector=f"#{status_id}", mode="morph"))
+        signals = {"isStreaming": False, "status": "cancelled"}
+        signals[sig_key] = False
+        frames.append(DatastarSSE.patch_signals(signals))
         return frames, True
 
     if event_type == "error":
         err_msg = payload.get("error", "Unknown error")
-        frag = f"""<div id="blueprint-status" class="agent-step error">
+        frag = f"""<div id="{status_id}" class="agent-step error">
                     <span class="badge badge-error">Error</span>
                     <strong>{err_msg}</strong>
                 </div>"""
-        frames.append(DatastarSSE.patch_elements(frag, selector="#blueprint-status", mode="morph"))
-        frames.append(DatastarSSE.patch_signals({"isStreaming": False, "status": "error"}))
+        frames.append(DatastarSSE.patch_elements(frag, selector=f"#{status_id}", mode="morph"))
+        signals = {"isStreaming": False, "status": "error"}
+        signals[sig_key] = False
+        frames.append(DatastarSSE.patch_signals(signals))
         return frames, True
 
     return frames, False
@@ -372,9 +400,14 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
     from asgiref.sync import sync_to_async
     from .visualizer import render_blueprint_visualizer_html
 
+    viz_id = _scoped_id("blueprint-visualizer", run_id)
+    status_id = _scoped_id("blueprint-status", run_id)
+    sig_key = _stream_signal_key(run_id)
+
     def sync_event_generator():
         yield DatastarSSE.merge_signals({
             "isStreaming": True,
+            sig_key: True,
             "runId": run_id,
             "status": "running",
         })
@@ -384,13 +417,15 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
         failed_step_names: list[str] = []
 
         if target_bp:
-            init_viz = render_blueprint_visualizer_html(target_bp, completed_steps=(), active_step=None)
+            init_viz = render_blueprint_visualizer_html(
+                target_bp, completed_steps=(), active_step=None, element_id=viz_id
+            )
             if init_viz:
-                yield DatastarSSE.patch_elements(init_viz, selector="#blueprint-visualizer", mode="morph")
+                yield DatastarSSE.patch_elements(init_viz, selector=f"#{viz_id}", mode="morph")
 
         if completed_text is not None:
             for frame in _render_blueprint_completed_frames(
-                completed_text, log_id, target_bp, completed_step_names, failed_step_names, in_tok, out_tok
+                completed_text, log_id, target_bp, completed_step_names, failed_step_names, in_tok, out_tok, run_id=run_id
             ):
                 yield frame
             return
@@ -412,6 +447,7 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
                     db_in,
                     db_out,
                     route_to=payload.get("route_to"),
+                    run_id=run_id,
                 ):
                     yield frame
                 terminal_sent = True
@@ -422,19 +458,19 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
                 _bp, db_text, db_in, db_out = _load_blueprint_stream_context(log_id)
                 if db_text is not None:
                     for frame in _render_blueprint_completed_frames(
-                        db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out
+                        db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out, run_id=run_id
                     ):
                         yield frame
                     terminal_sent = True
                     break
                 if _is_blueprint_task_unclaimed_ready(run_id):
                     queued_frag = (
-                        '<div id="blueprint-status" class="agent-step active">'
+                        f'<div id="{status_id}" class="agent-step active">'
                         '<span class="badge">Queued</span>'
                         '<strong>Task queued in database — waiting for background task worker '
                         '(run ./start_background_services.sh)...</strong></div>'
                     )
-                    yield DatastarSSE.patch_elements(queued_frag, selector="#blueprint-status", mode="morph")
+                    yield DatastarSSE.patch_elements(queued_frag, selector=f"#{status_id}", mode="morph")
                 continue
 
             frames, should_stop = _render_blueprint_event_frames(
@@ -450,7 +486,7 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
             _bp, db_text, db_in, db_out = _load_blueprint_stream_context(log_id)
             if db_text is not None:
                 for frame in _render_blueprint_completed_frames(
-                    db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out
+                    db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out, run_id=run_id
                 ):
                     yield frame
 
@@ -463,6 +499,7 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
 
         yield DatastarSSE.merge_signals({
             "isStreaming": True,
+            sig_key: True,
             "runId": run_id,
             "status": "running",
         })
@@ -472,13 +509,15 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
         failed_step_names: list[str] = []
 
         if target_bp:
-            init_viz = await render_viz_async(target_bp, completed_steps=(), active_step=None)
+            init_viz = await render_viz_async(
+                target_bp, completed_steps=(), active_step=None, element_id=viz_id
+            )
             if init_viz:
-                yield DatastarSSE.patch_elements(init_viz, selector="#blueprint-visualizer", mode="morph")
+                yield DatastarSSE.patch_elements(init_viz, selector=f"#{viz_id}", mode="morph")
 
         if completed_text is not None:
             for frame in await render_complete_async(
-                completed_text, log_id, target_bp, completed_step_names, failed_step_names, in_tok, out_tok
+                completed_text, log_id, target_bp, completed_step_names, failed_step_names, in_tok, out_tok, run_id=run_id
             ):
                 yield frame
             return
@@ -500,6 +539,7 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
                     db_in,
                     db_out,
                     route_to=payload.get("route_to"),
+                    run_id=run_id,
                 ):
                     yield frame
                 terminal_sent = True
@@ -510,19 +550,19 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
                 _bp, db_text, db_in, db_out = await load_ctx_async(log_id)
                 if db_text is not None:
                     for frame in await render_complete_async(
-                        db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out
+                        db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out, run_id=run_id
                     ):
                         yield frame
                     terminal_sent = True
                     break
                 if await check_ready_async(run_id):
                     queued_frag = (
-                        '<div id="blueprint-status" class="agent-step active">'
+                        f'<div id="{status_id}" class="agent-step active">'
                         '<span class="badge">Queued</span>'
                         '<strong>Task queued in database — waiting for background task worker '
                         '(run ./start_background_services.sh)...</strong></div>'
                     )
-                    yield DatastarSSE.patch_elements(queued_frag, selector="#blueprint-status", mode="morph")
+                    yield DatastarSSE.patch_elements(queued_frag, selector=f"#{status_id}", mode="morph")
                 continue
 
             frames, should_stop = await render_event_async(
@@ -538,7 +578,7 @@ def stream_blueprint(request, run_id: str, log_id: typing.Optional[str] = None):
             _bp, db_text, db_in, db_out = await load_ctx_async(log_id)
             if db_text is not None:
                 for frame in await render_complete_async(
-                    db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out
+                    db_text, log_id, target_bp or _bp, completed_step_names, failed_step_names, db_in, db_out, run_id=run_id
                 ):
                     yield frame
 

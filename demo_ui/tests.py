@@ -144,16 +144,16 @@ class DemoUIViewsTestCase(TestCase):
         log1 = conv.logs.first()
         self.assertIsNone(log1.parent_log)
         
-        # Verify max_new_tokens was 1500
-        mock_gen.assert_called_with(
-            messages=[
-                {"role": "system", "content": "You are a helpful study design assistant."},
-                {"role": "user", "content": "First message"}
-            ],
-            max_new_tokens=1500,
-            log_kwargs={"skip_log": True},
-            user=self.user
-        )
+        # Verify max_new_tokens was 1500 and system prompt includes base role + self-awareness
+        call_kwargs = mock_gen.call_args.kwargs
+        self.assertEqual(call_kwargs["max_new_tokens"], 1500)
+        self.assertEqual(call_kwargs["log_kwargs"], {"skip_log": True})
+        self.assertEqual(call_kwargs["user"], self.user)
+        sent_msgs = call_kwargs["messages"]
+        self.assertEqual(sent_msgs[0]["role"], "system")
+        self.assertIn("You are a helpful study design assistant.", sent_msgs[0]["content"])
+        self.assertIn("[MODEL SELF-AWARENESS]", sent_msgs[0]["content"])
+        self.assertEqual(sent_msgs[1], {"role": "user", "content": "First message"})
         
         # Turn 2
         res2 = self.client.post(url, {
@@ -888,7 +888,7 @@ class WS48SSEStreamingAndLogGroupingTests(TestCase):
                 return post_resp.content.decode("utf-8"), t_log
 
         post_html, turn_log = await sync_to_async(_post_blueprint_msg)()
-        self.assertIn('data-attr-open="$isStreaming"', post_html)
+        self.assertIn('data-attr-open="$isStreaming_', post_html)
 
         step_emitted_before_complete = False
         second_event_reached = False

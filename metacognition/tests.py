@@ -1092,17 +1092,55 @@ class AsyncStreamingAndGovernanceTests(TransactionTestCase):
             self.assertEqual(resp_approve.json().get("status"), "resumed")
 
     def test_demo_ui_streaming_markup_renders_stop_button_and_cancelled_frame(self):
-        """Verifies demo_ui streaming markup includes a Stop button wired to cancelBlueprintRun and cancelled SSE hides it."""
+        """Verifies demo_ui streaming markup scopes DOM IDs & signals per run_id so multi-turn blueprints never collide."""
         from demo_ui.views import _build_blueprint_streaming_markup
-        from metacognition.api import _render_blueprint_event_frames
+        from metacognition.api import _render_blueprint_completed_frames, _render_blueprint_event_frames
 
-        markup = _build_blueprint_streaming_markup(run_id="run-stop-42", log_id=99)
-        self.assertIn('id="blueprint-stop-btn-run-stop-42"', markup)
-        self.assertIn('data-show="$isStreaming"', markup)
-        self.assertIn("window.cancelBlueprintRun('run-stop-42', this)", markup)
+        m1 = _build_blueprint_streaming_markup(run_id="run-turn-1", log_id=99)
+        m2 = _build_blueprint_streaming_markup(run_id="run-turn-2", log_id=100)
 
-        frames, should_stop = _render_blueprint_event_frames(
-            run_id="run-stop-42",
+        self.assertIn('id="blueprint-stop-btn-run-turn-1"', m1)
+        self.assertIn('data-show="$isStreaming_run_turn_1"', m1)
+        self.assertIn("window.cancelBlueprintRun('run-turn-1', this)", m1)
+        self.assertIn('id="blueprint-final-response-run-turn-1"', m1)
+        self.assertIn('id="monologue-stream-run-turn-1"', m1)
+        self.assertIn('id="thinking-trace-summary-run-turn-1"', m1)
+
+        # Turn 2 markup must not collide with Turn 1 IDs or signals
+        self.assertIn('id="blueprint-final-response-run-turn-2"', m2)
+        self.assertIn('data-show="$isStreaming_run_turn_2"', m2)
+        self.assertNotIn('id="blueprint-final-response"', m2)
+        self.assertNotIn('id="monologue-stream"', m2)
+
+        # Turn 2 step_completed & completed frames target ONLY run-turn-2
+        step_frames, _ = _render_blueprint_event_frames(
+            run_id="run-turn-2",
+            event_type="step_completed",
+            payload={"step_name": "Grill User", "output": "Second question?", "route_to": "USER_INPUT_REQUIRED"},
+            target_bp=self.bp,
+            completed_step_names=[],
+            failed_step_names=[],
+        )
+        step_blob = "\n".join(step_frames)
+        self.assertIn("#monologue-stream-run-turn-2", step_blob)
+        self.assertIn("#thinking-trace-summary-run-turn-2", step_blob)
+
+        done_frames = _render_blueprint_completed_frames(
+            final_resp="Second question?",
+            log_id="100",
+            target_bp=self.bp,
+            completed_step_names=["Grill User"],
+            failed_step_names=[],
+            route_to="USER_INPUT_REQUIRED",
+            run_id="run-turn-2",
+        )
+        done_blob = "\n".join(done_frames)
+        self.assertIn("#blueprint-final-response-run-turn-2", done_blob)
+        self.assertIn("#blueprint-status-run-turn-2", done_blob)
+        self.assertIn('"isStreaming_run_turn_2": false', done_blob)
+
+        cancel_frames, should_stop = _render_blueprint_event_frames(
+            run_id="run-turn-1",
             event_type="cancelled",
             payload={"message": "Execution cancelled by user."},
             target_bp=self.bp,
@@ -1110,9 +1148,10 @@ class AsyncStreamingAndGovernanceTests(TransactionTestCase):
             failed_step_names=[],
         )
         self.assertTrue(should_stop)
-        combined = "\n".join(frames)
+        combined = "\n".join(cancel_frames)
         self.assertIn("Execution halted by user.", combined)
-        self.assertIn('"isStreaming": false', combined)
+        self.assertIn("#blueprint-status-run-turn-1", combined)
+        self.assertIn('"isStreaming_run_turn_1": false', combined)
 
     def test_execute_blueprint_async_mode(self):
         """Ticket 2.1: Verifies /api/meta/execute_blueprint/ returns task_id and stream_url with async_mode=True."""

@@ -137,6 +137,7 @@ def render_blueprint_visualizer_html(
     completed_steps: Optional[Iterable[str]] = None,
     active_step: Optional[str] = None,
     failed_steps: Optional[Iterable[str]] = None,
+    element_id: str = "blueprint-visualizer",
 ) -> str:
     """
     Renders pure HTML for the blueprint node visualizer.
@@ -151,7 +152,7 @@ def render_blueprint_visualizer_html(
     if not main_steps:
         return ""
 
-    out = ['<div id="blueprint-visualizer" class="blueprint-visualizer">']
+    out = [f'<div id="{html.escape(element_id)}" class="blueprint-visualizer">']
     
     # Row 1: Main Steps
     out.append('  <div class="visualizer-row">')
