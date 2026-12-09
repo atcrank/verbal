@@ -469,11 +469,6 @@ def seed_grips_stub_filler(CognitiveBlueprint, ReasoningStep, ToolDefinition):
         tool, _ = ToolDefinition.objects.get_or_create(name=t)
         step1.available_tools.add(tool)
 
-def seed_variant_scorer(CognitiveBlueprint, ReasoningStep, ToolDefinition):
-    bp, _ = CognitiveBlueprint.objects.update_or_create(
-        name="Variant Scorer",
-        defaults={'description': "Computes EWMA for ReasoningSteps and updates performance_score.", 'is_autonomous': True, 'is_canonical': True, 'category': 'SYSTEM'}
-    )
 def seed_nm_housekeeping(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     bp_qs = CognitiveBlueprint.objects.filter(name="NM_Housekeeping")
     if bp_qs.count() > 1:
@@ -1215,114 +1210,25 @@ def seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     step2.on_failure_step = step1  # Level-1 loop-back
     step2.save()
 
-def seed_reasoning_with_code_sandbox(CognitiveBlueprint, ReasoningStep, ToolDefinition):
-    bp, _ = CognitiveBlueprint.objects.update_or_create(
-        name="Reasoning with Code Sandbox",
-        defaults={'description': "Multi-step analytical reasoning and mathematical verification using the Python code sandbox.", 'is_canonical': True, 'category': 'REASONING'}
-    )
-    ReasoningStep.objects.filter(blueprint=bp).delete()
-    python_sandbox_tool = ToolDefinition.objects.filter(name="python_sandbox").first()
-
-    step1 = ReasoningStep.objects.create(
-        blueprint=bp,
-        name="Model Formulation & Sandbox Execution",
-        system_prompt=(
-            "You are a scientific research assistant specializing in experimental and engineering analysis. "
-            "Formulate the analytical equations for the user's problem. "
-            "Write and execute a clean, concise Python script using the `python_sandbox` tool to calculate exact numerical values, "
-            "trade-off curves, or parameter grids. Use simple print() statements to display the calculated results clearly. "
-            "When finished executing scripts, output an empty `tool_calls: []` list to advance to synthesis."
-        ),
-        is_start_node=True,
-        max_new_tokens=1500,
-    )
-    if python_sandbox_tool:
-        step1.available_tools.add(python_sandbox_tool)
-
-    step2 = ReasoningStep.objects.create(
-        blueprint=bp,
-        name="Synthesis & Design Recommendation",
-        system_prompt=(
-            "Review the sandbox calculation outputs. Verify that `python_sandbox` executed without errors and produced "
-            "concrete numerical values. If verified, synthesize a structured response for the researcher including: "
-            "1) Analytical formulation, 2) Key data points and trade-off table strictly matching the sandbox stdout, "
-            "and 3) Practical recommendations for experiment design factor levels. If the sandbox failed or was skipped, "
-            "critique what must be computed so the previous step can re-run."
-        ),
-        evaluation_criteria=(
-            "Pass only if `python_sandbox` executed cleanly (RC=0) with concrete printed results and the synthesized "
-            "response accurately reflects those observed values."
-        ),
-        max_retries=2,
-        max_new_tokens=1500,
-    )
-    step1.on_success_step = step2
-    step1.save()
-    step2.on_failure_step = step1
-    step2.save()
-
-def seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition):
-    bp, _ = CognitiveBlueprint.objects.update_or_create(
-        name="Escalation of Effort",
-        defaults={'description': "Research APIs dynamically, solve the problem with execution, and summarize the result.", 'is_canonical': True, 'category': 'REASONING'}
-    )
-    
-    ReasoningStep.objects.filter(blueprint=bp).delete()
-    
-    step1 = ReasoningStep.objects.create(
-        blueprint=bp,
-        name="Introspection and Planning",
-        system_prompt="You are a senior software engineer. The user has provided a complex request. Write a Python script to explore the environment (e.g., using `dir()`, `help()`, or reading docstrings of relevant modules) to understand how to solve the problem. Your script will be executed in the sandbox.",
-        is_start_node=True,
-    )
-    python_sandbox_tool = ToolDefinition.objects.filter(name="python_sandbox").first()
-    step1.save()
-    if python_sandbox_tool:
-        step1.available_tools.add(python_sandbox_tool)
-
-    step2 = ReasoningStep.objects.create(
-        blueprint=bp,
-        name="Execution",
-        system_prompt="Review the sandbox execution output from your previous introspection step. Now, write and run the final Python script via `python_sandbox` to solve the user's original request.",
-    )
-    if python_sandbox_tool:
-        step2.available_tools.add(python_sandbox_tool)
-
-    step3 = ReasoningStep.objects.create(
-        blueprint=bp,
-        name="Validation and Formulation",
-        system_prompt=(
-            "Review the sandbox execution output from your final script. Confirm that the script executed without "
-            "unhandled exceptions and answered the prompt. Formulate a clear natural-language response summarizing "
-            "the verified results (e.g. Expected Utility, Final Table, discovered entities). Do NOT dump raw code."
-        ),
-        evaluation_criteria=(
-            "Pass only if `python_sandbox` executed cleanly without unhandled errors in the execution step and the "
-            "formulated response clearly answers the user's original prompt from those outputs."
-        ),
-        max_retries=2,
-    )
-
-    step1.on_success_step = step2
-    step1.save()
-    step2.on_success_step = step3
-    step2.save()
-    step3.on_failure_step = step2
-    step3.save()
 
 def cleanup_legacy_corruptions(CognitiveBlueprint):
     """
-    Cleans up legacy and malformed blueprints:
+    Cleans up legacy, retired, and malformed blueprints:
     - Blueprints whose names start with punctuation (e.g. ':', ']', '[')
-    - Duplicate/redundant blueprint proposals (e.g. 'CognitiveBlueprintProposal' vs canonical 'Propose Blueprint')
+    - Retired/redundant blueprints pruned during catalog consolidation
     """
     from .models import bypass_canonical_lock
+    retired_names = {
+        "CognitiveBlueprintProposal",
+        "Variant Scorer",
+        "Escalation of Effort",
+        "Reasoning with Code Sandbox",
+        "Visual Evidence Investigator",
+    }
     with bypass_canonical_lock():
         for bp in CognitiveBlueprint.objects.all():
             name = bp.name.strip()
-            if name.startswith((':', ']', '[', '?', '!')):
-                bp.delete()
-            elif name in ("CognitiveBlueprintProposal",):
+            if name.startswith((':', ']', '[', '?', '!')) or name in retired_names:
                 bp.delete()
 
 
@@ -1339,9 +1245,7 @@ def seed_all():
         seed_architect(CognitiveBlueprint, ReasoningStep)
         seed_nightmanager(CognitiveBlueprint, ReasoningStep, ResponseSchema, ToolDefinition)
         seed_grill_me(CognitiveBlueprint, ReasoningStep)
-        seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-        seed_reasoning_with_code_sandbox(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         seed_lint_grips_node(CognitiveBlueprint, ReasoningStep, ResponseSchema)
         seed_lint_grips_edge(CognitiveBlueprint, ReasoningStep, ResponseSchema)
         seed_grips_stub_filler(CognitiveBlueprint, ReasoningStep, ToolDefinition)
@@ -1354,7 +1258,7 @@ def seed_all():
         seed_propose_blueprint(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         seed_deep_reader(CognitiveBlueprint, ReasoningStep, ToolDefinition, ResponseSchema)
         seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-        seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        seed_research_assistance(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         seed_document_config_author(CognitiveBlueprint, ReasoningStep, ToolDefinition)
 
 
@@ -1449,10 +1353,11 @@ def seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition):
         bp, _ = CognitiveBlueprint.objects.update_or_create(
             name="Evidence Extractor",
             defaults={
-                'description': "Retrieves relevant literature chunks deterministically and extracts cited, quantitative empirical findings into working memory.",
+                'description': "Internal sub-blueprint: retrieves literature chunks deterministically and extracts cited, quantitative empirical findings into working memory.",
                 'is_canonical': True,
                 'is_autonomous': True,
-                'category': 'REASONING'
+                'category': 'REASONING',
+                'output_kind': 'CONTEXT',
             }
         )
 
@@ -1498,20 +1403,23 @@ def seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition):
         step1.save()
 
 
-def seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition):
+def seed_research_assistance(CognitiveBlueprint, ReasoningStep, ToolDefinition):
     """
-    Seeds the canonical Visual Evidence Investigator blueprint.
-    Demonstrates pure_tool retrieval followed by on-demand multimodal visual inspection of figure assets.
+    Seeds the canonical user-facing Research Assistance blueprint (formerly
+    Visual Evidence Investigator). Performs deterministic literature retrieval
+    followed by on-demand multimodal visual inspection of figure/chart assets
+    and citation-grounded empirical synthesis.
     """
     from .models import bypass_canonical_lock
     with bypass_canonical_lock():
         bp, _ = CognitiveBlueprint.objects.update_or_create(
-            name="Visual Evidence Investigator",
+            name="Research Assistance",
             defaults={
-                'description': "Retrieves literature chunks deterministically and inspects charts, plots, and figures using multimodal tools to extract exact numerical and empirical evidence into working memory.",
+                'description': "Retrieves literature chunks deterministically, inspects charts and figures on demand, and synthesizes citation-grounded empirical answers.",
                 'is_canonical': True,
                 'is_autonomous': True,
-                'category': 'REASONING'
+                'category': 'REASONING',
+                'output_kind': 'ANSWER',
             }
         )
 
@@ -1876,8 +1784,6 @@ def seed_task_decomposer(CognitiveBlueprint, ReasoningStep, ResponseSchema, Tool
             seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         if not CognitiveBlueprint.objects.filter(name="StrategicPlan").exists():
             seed_strategic_plan(CognitiveBlueprint, ReasoningStep, ResponseSchema)
-        if not CognitiveBlueprint.objects.filter(name="Escalation of Effort").exists():
-            seed_escalation_of_effort(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         if not CognitiveBlueprint.objects.filter(name="Computational Logic").exists():
             seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition)
 
@@ -1905,8 +1811,8 @@ def seed_task_decomposer(CognitiveBlueprint, ReasoningStep, ResponseSchema, Tool
                 "and assign each sub-task to the most appropriate available sub-blueprint:\n"
                 "- 'Evidence Extractor': Retrieve literature chunks from the corpus and extract cited empirical findings (zero-sandbox)\n"
                 "- 'StrategicPlan': Draft a structured multi-item plan with prerequisites, deliverables, and risks (zero-sandbox)\n"
+                "- 'Document & Config Author': Author and save validated YAML, JSON, Markdown, or CSV files to the workspace (zero-sandbox)\n"
                 "- 'Computational Logic': Focused Python calculation and verification (requires code-execution clearance)\n"
-                "- 'Escalation of Effort': General-purpose Python execution worker (requires code-execution clearance)\n"
                 "- 'Propose Blueprint': Blueprint design worker\n"
             ),
             is_start_node=True, output_schema=schema_queue

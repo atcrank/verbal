@@ -868,7 +868,7 @@ class TaskItem(BaseModel):
     goal: str = Field(description="The self-contained goal or prompt for this task item.")
     delegated_blueprint: str = Field(
         default="Evidence Extractor",
-        description="The blueprint name to delegate this task to, e.g. 'Evidence Extractor', 'StrategicPlan', 'Computational Logic', or 'Escalation of Effort'."
+        description="The blueprint name to delegate this task to, e.g. 'Evidence Extractor', 'StrategicPlan', 'Document & Config Author', or 'Computational Logic'."
     )
 
 class TaskQueue(BaseModel):

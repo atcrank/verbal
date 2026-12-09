@@ -416,6 +416,8 @@ def index(request):
             .exclude(name="CognitiveBlueprintProposal")
             .order_by("name")
         )
+    available_blueprints = []
+    locked_blueprints = []
     for bp in blueprints:
         compat = evaluate_blueprint_governance(bp, request.user)
         bp.governance_status = compat["status"]
@@ -423,6 +425,10 @@ def index(request):
         bp.is_degraded = compat["is_degraded"]
         bp.governance_badge = compat["badge_text"]
         bp.governance_tooltip = compat["tooltip"]
+        if bp.is_locked:
+            locked_blueprints.append(bp)
+        else:
+            available_blueprints.append(bp)
     
     active_conversation = None
     initial_logs = []
@@ -439,6 +445,8 @@ def index(request):
     return render(request, 'demo_ui/index.html', {
         'conversations': conversations,
         'blueprints': blueprints,
+        'available_blueprints': available_blueprints,
+        'locked_blueprints': locked_blueprints,
         'active_conversation': active_conversation,
         'initial_logs': initial_logs,
         'initial_files': initial_files,
