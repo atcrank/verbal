@@ -3304,15 +3304,16 @@ class PureToolExecutionAndEvidenceMergingTests(TestCase):
                 self.assertIn("text_only_grounded", res)
                 self.assertIn("77-GHz radar", res)
 
-    def test_seed_visual_evidence_investigator_blueprint(self):
-        """Verifies that the canonical Visual Evidence Investigator blueprint seeds properly."""
-        from metacognition.seed import seed_visual_evidence_investigator
+    def test_seed_research_assistance_blueprint(self):
+        """Verifies that the canonical Research Assistance blueprint seeds properly."""
+        from metacognition.seed import seed_research_assistance
         from metacognition.models import CognitiveBlueprint, ReasoningStep, ToolDefinition
 
-        seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-        bp = CognitiveBlueprint.objects.filter(name="Visual Evidence Investigator").first()
+        seed_research_assistance(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        bp = CognitiveBlueprint.objects.filter(name="Research Assistance").first()
         self.assertIsNotNone(bp)
         self.assertTrue(bp.is_canonical)
+        self.assertEqual(bp.output_kind, "ANSWER")
 
         steps = list(bp.steps.order_by('id'))
         self.assertEqual(len(steps), 3)
@@ -4319,20 +4320,21 @@ class WS32HarnessHardeningTests(TestCase):
     def test_mocked_evidence_extractor_and_visual_contract(self, mock_doc, mock_gen):
         """Offline mocked contract suite preserving Trials 10-13 workflow checks."""
         from metacognition.seed import (
-            seed_tools, seed_evidence_extractor, seed_visual_evidence_investigator
+            seed_tools, seed_evidence_extractor, seed_research_assistance
         )
 
         seed_tools(ToolDefinition)
         seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-        seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        seed_research_assistance(CognitiveBlueprint, ReasoningStep, ToolDefinition)
 
         bp_ev = CognitiveBlueprint.objects.get(name="Evidence Extractor")
+        self.assertEqual(bp_ev.output_kind, "CONTEXT")
         mock_doc.return_value = "Candidate Chunks:\n1. [Li et al., 2023] 77-GHz radar 94.2% at 250C."
         mock_gen.return_value = ["- Finding: 77-GHz radar maintained 94.2% accuracy at 250C.\n- Citation: [Li et al., 2023]"]
         res_ev = run_blueprint(bp_ev.id, "Radar accuracy in smoke?", user_id=self.user.id)
         self.assertIn("94.2%", res_ev.get("final_response", ""))
 
-        bp_vis = CognitiveBlueprint.objects.get(name="Visual Evidence Investigator")
+        bp_vis = CognitiveBlueprint.objects.get(name="Research Assistance")
         with patch("llm_api.ai_service.AIService.supports_native_tools", return_value=True):
             mock_gen.side_effect = [
                 [[]],
@@ -4937,16 +4939,12 @@ class WS48SeedBlueprintFamilyAuditTests(TestCase):
         nm_step1 = nm_opt.steps.get(name="Fetch Next Task & Context")
         self.assertGreater(nm_step1.available_tools.count(), 0)
 
-        # 3. Reasoning with Code Sandbox & Escalation of Effort must gate final synthesis on sandbox execution
-        sandbox_bp = CognitiveBlueprint.objects.get(name="Reasoning with Code Sandbox")
-        synth_step = sandbox_bp.steps.get(name="Synthesis & Design Recommendation")
-        self.assertTrue(bool(synth_step.evaluation_criteria))
-        self.assertIsNotNone(synth_step.on_failure_step)
-
-        esc_bp = CognitiveBlueprint.objects.get(name="Escalation of Effort")
-        val_step = esc_bp.steps.get(name="Validation and Formulation")
-        self.assertTrue(bool(val_step.evaluation_criteria))
-        self.assertIsNotNone(val_step.on_failure_step)
+        # 3. Retired redundant/orphaned blueprints are pruned by seed_all(), while Research Assistance & Document & Config Author exist
+        for retired in ("Variant Scorer", "Escalation of Effort", "Reasoning with Code Sandbox", "Visual Evidence Investigator"):
+            self.assertFalse(CognitiveBlueprint.objects.filter(name=retired).exists(), f"Retired blueprint {retired!r} should be pruned")
+        self.assertTrue(CognitiveBlueprint.objects.filter(name="Research Assistance", output_kind="ANSWER").exists())
+        self.assertTrue(CognitiveBlueprint.objects.filter(name="Document & Config Author", output_kind="ANSWER").exists())
+        self.assertTrue(CognitiveBlueprint.objects.filter(name="Evidence Extractor", output_kind="CONTEXT").exists())
 
         # 4. Propose Blueprint, LintGripsEdge, LintGripsNode, EvaluateConceptNeighbors, EvaluateCrossDomain, Grips Stub Filler
         propose_bp = CognitiveBlueprint.objects.get(name="Propose Blueprint")

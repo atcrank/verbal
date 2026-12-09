@@ -7,7 +7,7 @@ An autonomous robotics research team is designing an empirical intervention tria
 In this third tutorial, the researcher investigates the 6-factor combinatory engineering space grounded in Trial 2's literature extraction:
 
 1. **Experimental Formulation**: Poses the $3 \times 2$ factorial study (3 sensor payloads $\times$ 2 terrain locomotion profiles) with a 960Wh usable battery reserve and a 120-minute minimum operational mission threshold ($T_{op} \ge 120$).
-2. **Strict Role Separation**: The researcher does **NOT** write Python code. The researcher describes the causal factors and operational goals in domain terms, instructing Reason to use the ``Reasoning with Code Sandbox`` cognitive blueprint.
+2. **Strict Role Separation**: The researcher does **NOT** write Python code. The researcher describes the causal factors and operational goals in domain terms, instructing Reason to use the ``Computational Logic`` cognitive blueprint.
 3. **Local Model Execution**: Verbal / Reason composes the Python simulation script ($T_{op} = \frac{E_{usable}}{P_{total}} \times 60$), executes it inside the Docker sandbox (``verbal_sandbox``), and synthesizes the resulting endurance table.
 4. **Active Adversarial Verification**: The researcher audits the model's simulation script and recommendation. If an inverted selection logic error occurs (e.g. recommending the minimum duration or a configuration below 120 minutes), the researcher flags the flaw and prompts a corrective turn.
 5. **Decisive Causal Finding**: The corrected tabulation proves that on heavy rubble (460W), zero onboard configurations can achieve 120 minutes, mathematically motivating deployable ad-hoc relays in Trial 4.
@@ -15,14 +15,14 @@ In this third tutorial, the researcher investigates the 6-factor combinatory eng
 Execution
 ---------
 
-First, we set up credentials and seed the ``Reasoning with Code Sandbox`` cognitive blueprint.
+First, we set up credentials and seed the ``Computational Logic`` cognitive blueprint.
 
     >>> import os, json, time, contextlib, io
     >>> os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
     >>> from pathlib import Path
     >>> from django.contrib.auth import get_user_model
     >>> from metacognition.models import CognitiveBlueprint, ReasoningStep, ToolDefinition, bypass_canonical_lock
-    >>> from metacognition.seed import seed_tools, seed_reasoning_with_code_sandbox
+    >>> from metacognition.seed import seed_tools, seed_computational_logic
     >>> from metacognition.tasks import run_blueprint
     >>> from llm_api.models import Conversation, PromptResponseLog
     >>> from demo_ui.demo_ui_trials.helpers import take_ui_screenshot, capture_ai_response, record_ui_doctest_run, timed_step
@@ -37,15 +37,15 @@ First, we set up credentials and seed the ``Reasoning with Code Sandbox`` cognit
 
     >>> with bypass_canonical_lock():
     ...     seed_tools(ToolDefinition)
-    ...     seed_reasoning_with_code_sandbox(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-    >>> bp = CognitiveBlueprint.objects.get(name="Reasoning with Code Sandbox")
+    ...     seed_computational_logic(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+    >>> bp = CognitiveBlueprint.objects.get(name="Computational Logic")
     >>> orig_max_tokens = {s.id: s.max_new_tokens for s in bp.steps.all()}
     >>> with bypass_canonical_lock():
     ...     for s in bp.steps.all():
     ...         s.max_new_tokens = 1500
     ...         s.save()
     >>> print(f"Blueprint configured: '{bp.name}', steps: {bp.steps.count()}")
-    Blueprint configured: 'Reasoning with Code Sandbox', steps: 2
+    Blueprint configured: 'Computational Logic', steps: 2
 
 Step 1: Posing Factorial Engineering Trade-Off Inquiry
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -66,7 +66,7 @@ The researcher formulates a rigorous combinatory study across 3 sensor payloads 
 
 Step 2: Browser Navigation & Blueprint Selection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-The researcher connects to the Reason Demo UI, selects the ``Reasoning with Code Sandbox`` cognitive blueprint, and inputs the domain inquiry.
+The researcher connects to the Reason Demo UI, selects the ``Computational Logic`` cognitive blueprint, and inputs the domain inquiry.
 
     >>> steps_recorded = []
     >>> pw = sync_playwright().start()
@@ -245,7 +245,7 @@ Step 5: Report Generation
     ...     blueprint_result=result,
     ...     scenario_description=(
     ...         "The researcher investigates a 6-factor combinatory space in the Docker sandbox using the "
-    ...         "'Reasoning with Code Sandbox' blueprint, then runs programmatic and UI verification over "
+    ...         "'Computational Logic' blueprint, then runs programmatic and UI verification over "
     ...         "actual sandbox outputs and synthesized numbers."
     ...     ),
     ...     expected_outcome=expected_outcome,

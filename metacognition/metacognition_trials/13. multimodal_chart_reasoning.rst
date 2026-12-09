@@ -1,7 +1,7 @@
 Scenario 13: Multimodal Visual Evidence and Empirical Chart Reasoning
 ======================================================================
 
-This trial demonstrates the canonical ``Visual Evidence Investigator`` blueprint.
+This trial demonstrates the canonical ``Research Assistance`` blueprint (formerly *Visual Evidence Investigator*).
 It highlights:
 1. **Deterministic Multimodal Retrieval (``pure_tool``)**: Step 1 executes ``document_reader`` to retrieve candidate literature passages and figure chunks without invoking the LLM, burning 0 LLM tokens and achieving immediate zero-inference retrieval.
 2. **On-Demand Visual Inspection (``inspect_chart_image``)**: Step 2 examines the retrieved chunks. Noting a figure chunk with an associated image asset (``Type: Visual Figure``), the agent detects that precise numerical coordinates are needed and calls ``inspect_chart_image`` on the image asset.
@@ -9,7 +9,7 @@ It highlights:
 
 Setup & Database Seeding
 ------------------------
-We initialize the canonical blueprint via ``seed_visual_evidence_investigator``, render a real plotted chart image, and seed a real visual figure ``RAGChunk``.
+We initialize the canonical blueprint via ``seed_research_assistance``, render a real plotted chart image, and seed a real visual figure ``RAGChunk``.
 
     >>> import os, json, contextlib, io, contextlib as _ctx
     >>> from unittest.mock import patch
@@ -20,13 +20,13 @@ We initialize the canonical blueprint via ``seed_visual_evidence_investigator``,
     >>> from llm_api.apps import service_registry
     >>> from llm_api.modality_detector import get_active_modality_status
     >>> from metacognition.models import CognitiveBlueprint, ReasoningStep, ToolDefinition
-    >>> from metacognition.seed import seed_tools, seed_visual_evidence_investigator
+    >>> from metacognition.seed import seed_tools, seed_research_assistance
     >>> from metacognition.tasks import run_blueprint
 
     >>> user, _ = User.objects.get_or_create(username="visual_trial_user")
     >>> seed_tools(ToolDefinition)
-    >>> seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition)
-    >>> bp = CognitiveBlueprint.objects.get(name="Visual Evidence Investigator")
+    >>> seed_research_assistance(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+    >>> bp = CognitiveBlueprint.objects.get(name="Research Assistance")
 
 Creating Test Figure Asset & Figure Chunk
 -----------------------------------------

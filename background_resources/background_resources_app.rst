@@ -60,7 +60,7 @@ Verbal supports first-class typed chunk entities via ``RAGChunk.ChunkType``:
 
 Downstream Reasoning & Visual Inspection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-When `metacognition` agents (such as the *Visual Evidence Investigator*) encounter a retrieved chunk with ``chunk_type == 'FIGURE'``, they can invoke the ``inspect_chart_image`` tool. The tool passes the cropped image asset to a visual-capable model to extract exact axis tick coordinates, regression curves, and empirical anomalies without hallucination.
+When `metacognition` agents (such as *Research Assistance*) encounter a retrieved chunk with ``chunk_type == 'FIGURE'``, they can invoke the ``inspect_chart_image`` tool. The tool passes the cropped image asset to a visual-capable model to extract exact axis tick coordinates, regression curves, and empirical anomalies without hallucination.
 
 Unified Retrieval & Deep RAG Architecture
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
