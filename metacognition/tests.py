@@ -5250,6 +5250,178 @@ class WS49SchemaGovernanceAndAdminTests(TestCase):
             self.assertIn("BLOCKED (RESTRICTED)", tools_res.content.decode("utf-8"))
 
 
+class WorkspaceDocumentToolpackTests(TestCase):
+    """
+    Tests zero-sandbox workspace document tools (YAML, JSON, Markdown, CSV, text),
+    defense-in-depth escape prevention, chat-only .rst refusal, RESTRICTED vs CHAT_ONLY
+    governance, and Demo UI download/SSE refresh.
+    """
+
+    def setUp(self):
+        import tempfile
+        from llm_api.models import Conversation
+
+        self.user = User.objects.create_user(username="ws_doc_user", password="pw")
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.conv = Conversation.objects.create(
+            user=self.user,
+            title="Workspace Document Test",
+            state_tree={"_workspace_dir": self.tmpdir.name},
+        )
+        self.state = {"conversation_id": str(self.conv.id), "user": self.user}
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_valid_yaml_json_markdown_csv_roundtrip_and_non_executable_mode(self):
+        import os
+        import stat
+        from pathlib import Path
+        from metacognition.workspace_tools import (
+            list_workspace_files,
+            read_workspace_file,
+            write_workspace_file,
+        )
+
+        res_yaml = write_workspace_file(
+            self.state,
+            {"filename": "configs/sim.yaml", "content": "study:\n  replications: 100\n  seed: 42\n"},
+        )
+        self.assertIn("Successfully saved validated .yaml", res_yaml)
+
+        res_json = write_workspace_file(
+            self.state,
+            {"filename": "factors.json", "content": '{"factors": ["temp", "load"]}'},
+        )
+        self.assertIn("Successfully saved validated .json", res_json)
+
+        res_md = write_workspace_file(
+            self.state,
+            {"filename": "protocol.md", "content": "# Study Protocol\n\n- Run 100 trials.\n"},
+        )
+        self.assertIn("Successfully saved validated .md", res_md)
+
+        # Verify non-executable 0o644 permissions
+        yaml_path = Path(self.tmpdir.name) / "configs" / "sim.yaml"
+        mode = stat.S_IMODE(os.stat(yaml_path).st_mode)
+        self.assertEqual(mode, 0o644)
+
+        listed = list_workspace_files(self.state, {})
+        self.assertIn("configs/sim.yaml", listed)
+        self.assertIn("factors.json", listed)
+        self.assertIn("protocol.md", listed)
+
+        read_back = read_workspace_file(self.state, {"filename": "configs/sim.yaml"})
+        self.assertIn("replications: 100", read_back)
+
+    def test_blocks_script_smuggling_unsafe_yaml_traversal_symlinks_and_rst(self):
+        import os
+        from pathlib import Path
+        from metacognition.workspace_tools import write_workspace_file
+
+        # 1. Shebang smuggling inside "safe" .md / .txt extensions
+        res_shebang_md = write_workspace_file(
+            self.state,
+            {"filename": "notes.md", "content": "#!/bin/bash\nrm -rf /\n"},
+        )
+        self.assertIn("shebang", res_shebang_md.lower())
+
+        res_shebang_py = write_workspace_file(
+            self.state,
+            {"filename": "notes.txt", "content": "#!/usr/bin/env python3\nimport os\n"},
+        )
+        self.assertIn("shebang", res_shebang_py.lower())
+
+        # 2. Unsafe YAML Python constructor tag
+        res_yaml_tag = write_workspace_file(
+            self.state,
+            {"filename": "evil.yaml", "content": "exploit: !!python/object/apply:os.system ['id']\n"},
+        )
+        self.assertIn("Disallowed YAML type tag", res_yaml_tag)
+
+        # 3. Malformed JSON / YAML returns actionable parse error
+        res_bad_json = write_workspace_file(
+            self.state,
+            {"filename": "broken.json", "content": '{"a": [1, 2,'},
+        )
+        self.assertIn("Invalid JSON syntax", res_bad_json)
+
+        # 4. .rst refused with chat-only guidance
+        res_rst = write_workspace_file(
+            self.state,
+            {"filename": "guide.rst", "content": "Title\n=====\n\n.. raw:: html\n"},
+        )
+        self.assertIn("disabled by policy", res_rst)
+        self.assertIn("```rst", res_rst)
+
+        # 5. Executable extension, path traversal, dotfiles, and symlink escape
+        self.assertIn("not permitted", write_workspace_file(self.state, {"filename": "run.sh", "content": "echo hi"}))
+        self.assertIn("not permitted", write_workspace_file(self.state, {"filename": "../escape.yaml", "content": "a: 1\n"}))
+        self.assertIn("not permitted", write_workspace_file(self.state, {"filename": ".env", "content": "SECRET=1"}))
+
+        outside = Path(self.tmpdir.name).parent / "outside_target.yaml"
+        symlink_path = Path(self.tmpdir.name) / "link.yaml"
+        os.symlink(outside, symlink_path)
+        self.assertIn("Symlink", write_workspace_file(self.state, {"filename": "link.yaml", "content": "a: 1\n"}))
+
+    def test_document_config_author_governance_in_restricted_vs_chat_only(self):
+        from metacognition.governance import evaluate_blueprint_governance
+        from metacognition.models import CognitiveBlueprint, ReasoningStep, ToolDefinition
+        from metacognition.seed import seed_document_config_author, seed_tools
+
+        seed_tools(ToolDefinition)
+        seed_document_config_author(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        bp = CognitiveBlueprint.objects.get(name="Document & Config Author")
+
+        # READY for STANDARD user in RESTRICTED mode (zero sandbox!)
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="RESTRICTED", ALLOW_MODEL_CODE_EXECUTION=False):
+            compat_restricted = evaluate_blueprint_governance(bp, self.user)
+            self.assertEqual(compat_restricted["status"], "READY")
+            self.assertFalse(compat_restricted["is_locked"])
+
+        # Unconditionally LOCKED in CHAT_ONLY mode
+        with self.settings(VERBAL_LOCKDOWN_LEVEL="CHAT_ONLY"):
+            compat_chat_only = evaluate_blueprint_governance(bp, self.user)
+            self.assertEqual(compat_chat_only["status"], "LOCKED")
+            self.assertTrue(compat_chat_only["is_locked"])
+
+    def test_demo_ui_download_headers_and_sse_workspace_files_refresh(self):
+        from django.urls import reverse
+        from llm_api.models import PromptResponseLog
+        from metacognition.api import _render_blueprint_completed_frames
+        from metacognition.workspace_tools import write_workspace_file
+
+        write_workspace_file(self.state, {"filename": "study.yaml", "content": "arms: 2\n"})
+        self.client.force_login(self.user)
+        resp = self.client.get(
+            reverse("demo_ui:download_file", kwargs={"conversation_id": str(self.conv.id), "filename": "study.yaml"})
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
+        if getattr(resp, "file_to_stream", None):
+            resp.file_to_stream.close()
+
+        log = PromptResponseLog.objects.create(
+            conversation=self.conv,
+            user=self.user,
+            user_prompt="Create study.yaml",
+            generated_response="Saved study.yaml",
+        )
+        frames = _render_blueprint_completed_frames(
+            final_resp="Saved study.yaml",
+            log_id=str(log.id),
+            target_bp=None,
+            completed_step_names=[],
+            failed_step_names=[],
+            run_id="ws-refresh-1",
+        )
+        blob = "\n".join(frames)
+        self.assertIn("#workspace-files-container", blob)
+        self.assertIn("study.yaml", blob)
+
+
+
 
 
 

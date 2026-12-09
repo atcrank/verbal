@@ -1240,21 +1240,25 @@ def _get_workspace_files_list(conversation):
 @login_required
 def download_file(request, conversation_id, filename):
     """Secure endpoint to download a generated file from a conversation workspace."""
+    from pathlib import Path
+
     conversation = get_object_or_404(Conversation, id=conversation_id, user=request.user)
-    workspace_dir = os.path.abspath(conversation.get_workspace_dir())
-    
-    if not os.path.exists(workspace_dir):
+    workspace_root = Path(conversation.get_workspace_dir()).resolve()
+
+    if not workspace_root.exists():
         raise Http404("Workspace directory not found")
-        
-    # Safe path resolution to prevent directory traversal
-    file_path = os.path.abspath(os.path.join(workspace_dir, filename))
-    if not file_path.startswith(workspace_dir):
+
+    # Safe symlink- and prefix-safe path resolution to prevent directory traversal
+    candidate = (workspace_root / filename).resolve()
+    if not candidate.is_relative_to(workspace_root):
         return HttpResponseForbidden("Access denied: path traversal attempt detected.")
-        
-    if not os.path.exists(file_path) or os.path.isdir(file_path):
+
+    if not candidate.exists() or candidate.is_dir():
         raise Http404("Requested file not found")
-        
-    return FileResponse(open(file_path, 'rb'), as_attachment=True, filename=os.path.basename(file_path))
+
+    response = FileResponse(open(candidate, 'rb'), as_attachment=True, filename=candidate.name)
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
 
 
 @login_required

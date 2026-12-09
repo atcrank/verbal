@@ -43,6 +43,9 @@
 * [2026-12-03] [Bug/UI/Benchmarking] WS51: Benchmarking Studio Model Discovery, Runtime Switching, Authentic Scoring, Atomic Standard Candle, and Synthetic Scenario Hardening (Status: completed) -> [../ws51_benchmarking_models_scoring_and_generators.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws51_benchmarking_models_scoring_and_generators.md)
 * [2026-12-03] [Bug/Inference/Host RAM] WS52: Safetensors `pread` Streaming for Large Checkpoint Loading (Gemma 4 12B `mmap` ENOMEM) (Status: completed) -> [../ws52_safetensors_pread_large_checkpoint_loading.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws52_safetensors_pread_large_checkpoint_loading.md)
 * [2026-12-07] [Security/Feature] Retire `AIR_GAPPED` label and add genuine Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: completed) -> [20261207_lockdown_levels_and_bare_llm_mode.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
+* [2026-12-09] [Architecture/Feature] Composable Domain Packs (Seeds, Tools, Models) & Site Debadging/Theming (Status: pending) -> [20261209_composable_domain_packs_and_debadging.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_composable_domain_packs_and_debadging.md)
+* [2026-12-09] [UX/Feature] Smart Blueprint Router for Undirected Chat (Status: pending) -> [20261209_smart_blueprint_router.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_smart_blueprint_router.md)
+* [2026-12-09] [Feature/Workspace] Non-Executable Workspace Document & YAML Toolpack (Status: completed) -> [20261209_non_executable_workspace_toolpack.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_non_executable_workspace_toolpack.md)
 
 
 

@@ -81,6 +81,15 @@
 - [x] [Security/Feature] Retire `AIR_GAPPED` label and add Bare-LLM / Chat-Only lockdown level above `RESTRICTED` (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261207_lockdown_levels_and_bare_llm_mode.md)
   *Summary*: `AIR_GAPPED` is currently functionally identical to `RESTRICTED` and inaccurately implies OS/network isolation. Replace it with a genuine strictest tier that runs as a bare LLM host (straight chat only, blocking all model-invoked tools including model-generated RAG/DB searches, while preserving human-initiated drag-and-drop RAG in `demo_ui`).
 
+- [ ] [Architecture/Feature] Composable Domain Packs (Seeds, Tools, Models) & Site Debadging/Theming (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_composable_domain_packs_and_debadging.md)
+  *Summary*: Extract site branding/theme into a configurable `SiteProfile` and decouple `metacognition` seeds, tools, and write-allowlists into composable Domain Packs (e.g. `research`, `home_admin`, `money_manager`, `creative`) that can be combined in one deployment for cross-pack synergies.
+
+- [ ] [UX/Feature] Smart Blueprint Router for Undirected Chat (Status: pending) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_smart_blueprint_router.md)
+  *Summary*: Add a lightweight decision model ("Auto / Smart Route") that inspects undirected user chat against active, governance-permitted Blueprints and routes or suggests the best Blueprint automatically (bypassed in `CHAT_ONLY` mode).
+
+- [x] [Feature/Workspace] Non-Executable Workspace Document & YAML Toolpack (Status: completed) -> [Link to note](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_non_executable_workspace_toolpack.md)
+  *Summary*: Add zero-sandbox `READ_ONLY`/`STATE_MUTATION` tools (`list_workspace_files`, `read_workspace_file`, `write_workspace_file`) jailed to `Conversation.get_workspace_dir()` with safe non-executable extensions (`.md`, `.yaml`, `.yml`, `.json`, `.csv`, `.txt`) and syntax validation so study-design specs and configs work in `RESTRICTED` mode.
+
 
 
 

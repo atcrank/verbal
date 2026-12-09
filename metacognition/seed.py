@@ -216,6 +216,35 @@ TOOL_SCHEMAS = {
         },
         "required": ["app_label", "model_name", "action", "parameters"],
     },
+    "list_workspace_files": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    },
+    "read_workspace_file": {
+        "type": "object",
+        "properties": {
+            "filename": {
+                "type": "string",
+                "description": "Relative path of a non-executable document inside the conversation workspace (e.g. 'study_config.yaml').",
+            },
+        },
+        "required": ["filename"],
+    },
+    "write_workspace_file": {
+        "type": "object",
+        "properties": {
+            "filename": {
+                "type": "string",
+                "description": "Relative filename with allowed non-executable extension (.yaml, .yml, .json, .md, .txt, .csv). Do NOT use .rst.",
+            },
+            "content": {
+                "type": "string",
+                "description": "Complete UTF-8 text content for the document (validated for syntax and safety before saving).",
+            },
+        },
+        "required": ["filename", "content"],
+    },
 }
 
 
@@ -258,6 +287,9 @@ def seed_tools(ToolDefinition):
         "search_grips_nodes": ("READ_ONLY", "STANDARD"),
         "search_past_conversations": ("READ_ONLY", "STANDARD"),
         "record_signal": ("STATE_MUTATION", "STANDARD"),
+        "list_workspace_files": ("READ_ONLY", "STANDARD"),
+        "read_workspace_file": ("READ_ONLY", "STANDARD"),
+        "write_workspace_file": ("STATE_MUTATION", "STANDARD"),
         "manage_dynamic_tools": ("META_GOVERNANCE", "ADMIN"),
         "promote_artifact": ("META_GOVERNANCE", "ADMIN"),
         "deprecate_tool": ("META_GOVERNANCE", "ADMIN"),
@@ -323,6 +355,9 @@ def seed_tools(ToolDefinition):
         ("search_grips_nodes", "Searches GRIPS knowledge graph for concept nodes.", "builtin", "metacognition.meta_tools.search_grips_nodes"),
         ("search_past_conversations", "Searches previous conversation logs for context.", "builtin", "metacognition.meta_tools.search_past_conversations"),
         ("record_signal", "Records telemetry/signals in working memory.", "builtin", "metacognition.meta_tools.record_signal"),
+        ("list_workspace_files", "Lists non-hidden documents currently saved in the active conversation workspace.", "builtin", "metacognition.workspace_tools.list_workspace_files"),
+        ("read_workspace_file", "Reads a validated non-executable text document (.yaml, .yml, .json, .md, .txt, .csv) from the active conversation workspace.", "builtin", "metacognition.workspace_tools.read_workspace_file"),
+        ("write_workspace_file", "Validates syntax/safety and saves a non-executable document (.yaml, .yml, .json, .md, .txt, .csv) to the conversation workspace for download. Refuses .rst and executable scripts.", "builtin", "metacognition.workspace_tools.write_workspace_file"),
         ("manage_dynamic_tools", "Creates or updates dynamic Python tools (dev research mode).", "builtin", "metacognition.meta_tools.manage_dynamic_tools"),
         ("promote_artifact", "Promotes an artifact to production (dev research mode).", "builtin", "metacognition.meta_tools.promote_artifact"),
         ("deprecate_tool", "Marks a tool as inactive (dev research mode).", "builtin", "metacognition.meta_tools.deprecate_tool"),
@@ -1320,6 +1355,88 @@ def seed_all():
         seed_deep_reader(CognitiveBlueprint, ReasoningStep, ToolDefinition, ResponseSchema)
         seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition)
         seed_visual_evidence_investigator(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+        seed_document_config_author(CognitiveBlueprint, ReasoningStep, ToolDefinition)
+
+
+def seed_document_config_author(CognitiveBlueprint, ReasoningStep, ToolDefinition):
+    """
+    Seeds the canonical zero-sandbox Document & Config Author blueprint.
+    Creates validated YAML, JSON, Markdown, CSV, or plain-text files in the
+    conversation workspace (safe in RESTRICTED mode), while presenting
+    reStructuredText (.rst) in chat for human copy/paste review.
+    """
+    from .models import bypass_canonical_lock
+
+    with bypass_canonical_lock():
+        bp, _ = CognitiveBlueprint.objects.update_or_create(
+            name="Document & Config Author",
+            defaults={
+                "description": (
+                    "Zero-sandbox author for validated YAML, JSON, Markdown, CSV, and text files saved "
+                    "to the conversation workspace (and chat-rendered reStructuredText for safe copy/paste)."
+                ),
+                "is_canonical": True,
+                "is_autonomous": True,
+                "category": "REASONING",
+                "output_kind": "ANSWER",
+            },
+        )
+
+        ReasoningStep.objects.filter(blueprint=bp).delete()
+
+        list_tool = ToolDefinition.objects.filter(name="list_workspace_files").first()
+        read_tool = ToolDefinition.objects.filter(name="read_workspace_file").first()
+        write_tool = ToolDefinition.objects.filter(name="write_workspace_file").first()
+
+        step1 = ReasoningStep.objects.create(
+            blueprint=bp,
+            name="Draft & Save Document",
+            is_start_node=True,
+            include_state_tree=True,
+            max_retries=3,
+            system_prompt=(
+                "You are a meticulous technical document and configuration author working in a zero-sandbox workspace.\n"
+                "Rules:\n"
+                "1. If the user wants a YAML (.yaml/.yml), JSON (.json), Markdown (.md), CSV (.csv), or plain-text (.txt) "
+                "file—or wants to update an existing workspace document—use `list_workspace_files` / `read_workspace_file` "
+                "when needed and save the complete validated file with `write_workspace_file`.\n"
+                "2. If `write_workspace_file` returns a syntax or validation error, fix the issue and call "
+                "`write_workspace_file` again until it succeeds.\n"
+                "3. Never include executable shebangs (`#!`) or unsafe YAML tags (`!!python/...`).\n"
+                "4. IMPORTANT for reStructuredText (.rst): Do NOT attempt to write `.rst` files to disk. Instead, "
+                "output an empty `tool_calls: []` list immediately so the presentation step renders the complete "
+                "reStructuredText inside a fenced ```rst code block in chat for the user to inspect and copy/paste."
+            ),
+            evaluation_criteria=(
+                "Output passed=True if either (a) `write_workspace_file` succeeded without errors for the requested "
+                "YAML/JSON/Markdown/CSV/text deliverable, OR (b) the user asked for reStructuredText (.rst) which is "
+                "chat-only and will be presented in the next step. Output passed=False if a requested file write failed "
+                "with a syntax/validation error and has not yet been fixed."
+            ),
+        )
+        for tool in (list_tool, read_tool, write_tool):
+            if tool:
+                step1.available_tools.add(tool)
+
+        step2 = ReasoningStep.objects.create(
+            blueprint=bp,
+            name="Summarize & Present Deliverable",
+            include_state_tree=True,
+            system_prompt=(
+                "Present the finished deliverable clearly to the user:\n"
+                "- If a file was saved via `write_workspace_file`, name the exact saved file, confirm it passed "
+                "validation and is ready to download in the Workspace Files panel, and briefly summarize its structure "
+                "and any key assumptions.\n"
+                "- If the user requested reStructuredText (.rst), render the complete, clean reStructuredText inside a "
+                "single fenced ```rst code block so the user can review and copy/paste it safely (note that .rst is "
+                "intentionally kept chat-only rather than written to disk)."
+            ),
+            max_new_tokens=1800,
+        )
+
+        step1.on_success_step = step2
+        step1.on_failure_step = step1
+        step1.save()
 
 
 def seed_evidence_extractor(CognitiveBlueprint, ReasoningStep, ToolDefinition):
