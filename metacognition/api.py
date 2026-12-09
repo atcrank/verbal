@@ -269,6 +269,26 @@ def _render_blueprint_completed_frames(
         in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{input_tokens}</span>'
         frames.append(DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph"))
 
+    # Refresh the Demo UI Workspace Files panel if the blueprint wrote any workspace documents
+    if log_id:
+        try:
+            from django.template.loader import render_to_string
+            from demo_ui.views import _get_workspace_files_list
+
+            log_obj = PromptResponseLog.objects.select_related("conversation").filter(id=log_id).first()
+            if log_obj and log_obj.conversation:
+                ws_files = _get_workspace_files_list(log_obj.conversation)
+                if ws_files:
+                    ws_html = render_to_string(
+                        "demo_ui/workspace_files.html",
+                        {"files": ws_files, "conversation_id": str(log_obj.conversation.id)},
+                    )
+                    frames.append(
+                        DatastarSSE.patch_elements(ws_html, selector="#workspace-files-container", mode="morph")
+                    )
+        except Exception as exc:
+            logger.debug("Skipping workspace-files SSE refresh for log %s: %s", log_id, exc)
+
     signals = {
         "isStreaming": False,
         "status": "awaiting_input" if awaiting_reply else "completed",
