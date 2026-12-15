@@ -17,7 +17,16 @@ import torch
 from .torch_compat import apply_torch_compatibility_shims
 apply_torch_compatibility_shims()
 
-from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline, BitsAndBytesConfig, GenerationConfig
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+    pipeline,
+    BitsAndBytesConfig,
+    GenerationConfig,
+    StoppingCriteria,
+    StoppingCriteriaList,
+    TextIteratorStreamer,
+)
 import outlines
 from outlines import models as outline_models
 
@@ -35,6 +44,24 @@ class GenerationMetrics:
     tokens_per_second: float = 0.0
     time_to_first_token_ms: float | None = None
     prompt_eval_tokens_per_second: float | None = None
+
+
+class GenerationCancelledError(Exception):
+    """Raised when an in-flight streaming LLM generation is cancelled by the user."""
+
+    def __init__(self, partial_text: str = "", message: str = "Generation cancelled by user"):
+        super().__init__(message)
+        self.partial_text = partial_text
+
+
+class _EventStoppingCriteria(StoppingCriteria):
+    """Hugging Face StoppingCriteria that halts model.generate() as soon as cancel_event is set."""
+
+    def __init__(self, cancel_event: threading.Event):
+        self.cancel_event = cancel_event
+
+    def __call__(self, input_ids, scores, **kwargs) -> bool:
+        return self.cancel_event.is_set()
 
 DEFAULT_CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -922,7 +949,20 @@ class AIService:
         except Exception as e:
             logger.info(f'Warning: Failed to log prompt response: {e}')
 
-    def _execute_openai_standard_request(self, messages, max_new_tokens, temperature, num_return_sequences, response_schema=None, user=None, tools=None, lora_adapter=None, **kwargs):
+    def _execute_openai_standard_request(
+        self,
+        messages,
+        max_new_tokens,
+        temperature,
+        num_return_sequences,
+        response_schema=None,
+        user=None,
+        tools=None,
+        lora_adapter=None,
+        on_chunk=None,
+        should_cancel=None,
+        **kwargs,
+    ):
         """Unifies HTTP calls to either external (OpenAI) or internal proxy endpoints."""
         api_url = f"{self.inference_url.rstrip('/')}/v1/chat/completions"
         api_key = None
@@ -1010,9 +1050,31 @@ class AIService:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        use_streaming = bool(
+            on_chunk is not None
+            and response_schema is None
+            and num_return_sequences == 1
+            and not tools
+        )
+        if use_streaming:
+            payload["stream"] = True
+
         try:
-            logger.info(f"🚀 Routing inference request to: {api_url} (Model: {target_model})")
+            logger.info(f"🚀 Routing inference request to: {api_url} (Model: {target_model}, stream={use_streaming})")
             timeout = kwargs.get("timeout") or getattr(settings, "LLM_REQUEST_TIMEOUT", 120)
+
+            if use_streaming:
+                return self._consume_openai_stream_request(
+                    api_url=api_url,
+                    headers=headers,
+                    payload=payload,
+                    timeout=timeout,
+                    target_model=target_model,
+                    on_chunk=on_chunk,
+                    should_cancel=should_cancel,
+                    return_usage=kwargs.get("return_usage", False),
+                )
+
             response = requests.post(api_url, headers=headers, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
@@ -1052,8 +1114,188 @@ class AIService:
                 return out_res, data.get("usage", {}), data.get("model", "Unknown")
             return out_res
 
+        except GenerationCancelledError:
+            raise
         except requests.exceptions.RequestException as e:
             raise ConnectionError(f"Failed to communicate with API at {api_url}: {e}")
+
+    def _consume_openai_stream_request(
+        self,
+        api_url: str,
+        headers: dict,
+        payload: dict,
+        timeout: float,
+        target_model: str,
+        on_chunk,
+        should_cancel=None,
+        return_usage: bool = False,
+    ):
+        """
+        Consumes an OpenAI-compatible SSE chat completion stream, invoking `on_chunk(delta)`
+        for each text delta and checking `should_cancel()` to abort mid-generation.
+        Falls back cleanly if the server ignores `stream=True` and returns standard JSON.
+        """
+        response = requests.post(api_url, headers=headers, json=payload, timeout=timeout, stream=True)
+        try:
+            response.raise_for_status()
+            content_type = (response.headers.get("Content-Type") or "").lower()
+
+            # Fallback: server ignored stream=True and returned plain JSON
+            if "application/json" in content_type and "text/event-stream" not in content_type:
+                data = response.json()
+                choice = (data.get("choices") or [{}])[0]
+                msg = choice.get("message", {})
+                content = msg.get("content") or str(msg.get("reasoning") or "")
+                if content:
+                    on_chunk(content)
+                if return_usage:
+                    return content, data.get("usage", {}), data.get("model", target_model)
+                return content
+
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            usage: dict = {}
+            resolved_model = target_model
+
+            for raw_line in response.iter_lines(decode_unicode=True):
+                if should_cancel and should_cancel():
+                    partial = "".join(content_parts) or "".join(reasoning_parts)
+                    raise GenerationCancelledError(partial_text=partial)
+
+                if not raw_line:
+                    continue
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+
+                try:
+                    chunk_obj = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                if chunk_obj.get("model"):
+                    resolved_model = chunk_obj["model"]
+                if chunk_obj.get("usage"):
+                    usage = chunk_obj["usage"]
+
+                choices = chunk_obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                delta_text = delta.get("content") or ""
+                if delta_text:
+                    content_parts.append(delta_text)
+                    on_chunk(delta_text)
+                elif delta.get("reasoning"):
+                    reasoning_parts.append(str(delta["reasoning"]))
+
+            if should_cancel and should_cancel():
+                partial = "".join(content_parts) or "".join(reasoning_parts)
+                raise GenerationCancelledError(partial_text=partial)
+
+            final_text = "".join(content_parts)
+            if not final_text and reasoning_parts:
+                final_text = "".join(reasoning_parts)
+                on_chunk(final_text)
+
+            if self.role == "worker":
+                time.sleep(0.5)
+
+            if return_usage:
+                return final_text, usage, resolved_model
+            return final_text
+        finally:
+            response.close()
+
+    def stream_local_response(
+        self,
+        messages,
+        max_new_tokens: int = 1500,
+        temperature: float = 0.7,
+        lora_adapter=None,
+        cancel_event: threading.Event | None = None,
+    ):
+        """
+        Streams decoded text chunks from the local PyTorch/Transformers model using
+        `TextIteratorStreamer` in a background thread. Setting `cancel_event` (or closing
+        the returned generator) halts `model.generate()` via `_EventStoppingCriteria`.
+        """
+        stop_event = cancel_event or threading.Event()
+        gen_thread: threading.Thread | None = None
+        gen_error: list[Exception] = []
+
+        with self._lock:
+            if self.model is None:
+                try:
+                    self.load_models()
+                except Exception as e:
+                    logger.exception(f"Error loading models in stream_local_response: {e}")
+            if self.model is None:
+                err_detail = getattr(self, "load_error", None) or (
+                    "No Local AI Model is active in System Configuration, "
+                    "and no External API is configured for this user."
+                )
+                raise RuntimeError(f"Local AI Model '{self.model_id}' failed to load: {err_detail}")
+
+            if lora_adapter:
+                self.set_active_adapter(adapter_path=lora_adapter.file_path, adapter_name=lora_adapter.name)
+            else:
+                self.set_active_adapter(None)
+
+            msgs_summary = _sanitize_messages(self.summarize_conversation(messages))
+            prompt = self.format_chat_prompt(msgs_summary, add_generation_prompt=True)
+            inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
+            do_sample = temperature > 0.0
+
+            streamer = TextIteratorStreamer(
+                self.tokenizer,
+                skip_prompt=True,
+                skip_special_tokens=True,
+            )
+            stopping_criteria = StoppingCriteriaList([_EventStoppingCriteria(stop_event)])
+
+            def _run_generate():
+                try:
+                    self.model.generate(
+                        **inputs,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature if do_sample else None,
+                        top_p=0.95 if do_sample else None,
+                        top_k=50 if do_sample else None,
+                        do_sample=do_sample,
+                        eos_token_id=self.terminators,
+                        pad_token_id=self.tokenizer.pad_token_id,
+                        num_return_sequences=1,
+                        repetition_penalty=1.05,
+                        streamer=streamer,
+                        stopping_criteria=stopping_criteria,
+                    )
+                except Exception as exc:
+                    gen_error.append(exc)
+                    # Ensure streamer unblocks if generate() fails before emitting EOS
+                    try:
+                        streamer.end()
+                    except Exception:
+                        pass
+
+            gen_thread = threading.Thread(target=_run_generate, daemon=True)
+            gen_thread.start()
+            try:
+                for text_chunk in streamer:
+                    if stop_event.is_set():
+                        break
+                    if text_chunk:
+                        yield text_chunk
+            finally:
+                stop_event.set()
+                if gen_thread is not None and gen_thread.is_alive():
+                    gen_thread.join(timeout=5.0)
+
+            if gen_error and not stop_event.is_set():
+                raise gen_error[0]
 
     @staticmethod
     def _extract_json_schema_dict(response_schema):
@@ -1253,6 +1495,8 @@ class AIService:
                         logger.info(f'⚠️ Validation error (Attempt {attempt + 1}/{max_validation_attempts}): {ve}')
                         continue  # Schema failed. Let the inner loop try another generation attempt.
                     
+                except GenerationCancelledError:
+                    raise
                 except Exception as e:
                     last_error = e
                     logger.info(f'⚠️ Generation error (Attempt {attempt + 1}/{max_validation_attempts}): {e}')
@@ -1302,7 +1546,9 @@ class AIService:
                            user=None,
                            num_return_sequences=1,
                            tools=None,
-                           lora_adapter=None):
+                           lora_adapter=None,
+                           on_chunk=None,
+                           should_cancel=None):
         """
         Generates an unstructured text response.
         
@@ -1338,7 +1584,17 @@ class AIService:
             def proxy_callable(msgs, max_tok, temp, n):
                 start = time.perf_counter()
                 res, usage, model_name = self._execute_openai_standard_request(
-                    msgs, max_tok, temp, n, None, user=user, tools=tools, lora_adapter=lora_adapter, return_usage=True
+                    msgs,
+                    max_tok,
+                    temp,
+                    n,
+                    None,
+                    user=user,
+                    tools=tools,
+                    lora_adapter=lora_adapter,
+                    on_chunk=on_chunk,
+                    should_cancel=should_cancel,
+                    return_usage=True,
                 )
                 duration_ms = (time.perf_counter() - start) * 1000
                 output_tokens = usage.get("completion_tokens", 0)
@@ -1360,6 +1616,35 @@ class AIService:
             generate_callable = proxy_callable
         else:
             def local_callable(msgs, max_tok, temp, n):
+                if on_chunk is not None and n == 1:
+                    start = time.perf_counter()
+                    cancel_event = threading.Event()
+                    parts: list[str] = []
+                    for chunk in self.stream_local_response(
+                        msgs,
+                        max_new_tokens=max_tok,
+                        temperature=temp,
+                        lora_adapter=lora_adapter,
+                        cancel_event=cancel_event,
+                    ):
+                        if should_cancel and should_cancel():
+                            cancel_event.set()
+                            raise GenerationCancelledError(partial_text="".join(parts))
+                        parts.append(chunk)
+                        on_chunk(chunk)
+                    if should_cancel and should_cancel():
+                        cancel_event.set()
+                        raise GenerationCancelledError(partial_text="".join(parts))
+                    full_text = "".join(parts)
+                    duration_ms = (time.perf_counter() - start) * 1000
+                    output_tokens = int(len(full_text.split()) * 1.3) if full_text else 0
+                    _last_generation_metrics.metrics = GenerationMetrics(
+                        output_tokens=output_tokens,
+                        total_duration_ms=duration_ms,
+                        tokens_per_second=(output_tokens / (duration_ms / 1000)) if duration_ms > 0 else 0.0,
+                    )
+                    return [full_text]
+
                 with self._lock:
                     if self.model is None:
                         try:

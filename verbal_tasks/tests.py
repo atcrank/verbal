@@ -749,5 +749,53 @@ class PostgresEventsTests(TestCase):
         self.assertLess(elapsed, 1.5, f"Async generator hung for {elapsed:.2f}s instead of respecting timeout=0.3s")
         self.assertEqual(len(events), 0)
 
+    def test_runtime_flag_persists_across_processes_via_db(self):
+        """WS53: RuntimeFlag persists in PostgreSQL so worker sees flags set by web."""
+        from verbal_tasks.models import RuntimeFlag
+        from verbal_tasks.postgres_events import (
+            _runtime_flags,
+            clear_runtime_flag,
+            get_runtime_flag,
+            is_runtime_flag_set,
+            set_runtime_flag,
+        )
+
+        key = "verbal_cancel_cross_process_run_1"
+        set_runtime_flag(key, "1", ttl=60)
+        self.assertTrue(RuntimeFlag.objects.filter(key=key).exists())
+
+        # Simulate a separate worker process with an empty in-memory dict
+        _runtime_flags.clear()
+        self.assertTrue(is_runtime_flag_set(key))
+        self.assertEqual(get_runtime_flag(key), "1")
+
+        # Overwrite value
+        set_runtime_flag(key, "partial text snapshot", ttl=60)
+        _runtime_flags.clear()
+        self.assertEqual(get_runtime_flag(key), "partial text snapshot")
+
+        # Clear removes from DB and memory
+        clear_runtime_flag(key)
+        self.assertFalse(is_runtime_flag_set(key))
+        self.assertFalse(RuntimeFlag.objects.filter(key=key).exists())
+
+    def test_runtime_flag_honors_ttl_expiration_in_db(self):
+        """WS53: Expired RuntimeFlag rows return None and are pruned on read."""
+        from datetime import timedelta
+        from django.utils import timezone
+        from verbal_tasks.models import RuntimeFlag
+        from verbal_tasks.postgres_events import get_runtime_flag, is_runtime_flag_set
+
+        key = "verbal_cancel_expired_run_2"
+        RuntimeFlag.objects.create(
+            key=key,
+            value="1",
+            expires_at=timezone.now() - timedelta(seconds=5),
+        )
+        self.assertFalse(is_runtime_flag_set(key))
+        self.assertIsNone(get_runtime_flag(key))
+        self.assertFalse(RuntimeFlag.objects.filter(key=key).exists())
+
+
 
 

@@ -691,3 +691,61 @@ class MindmapViewTests(TestCase):
         self.assertIn("At least 2 notes", res_warn["message"])
 
 
+class WS53WorkOrganisationStreamingTests(TestCase):
+    """WS53: Verifies native async whiteboard SSE and true incremental LLM streaming."""
+
+    async def test_stream_session_events_is_async_under_asgi(self):
+        from django.test import AsyncRequestFactory
+        from .api import stream_session_events
+
+        captured_timeouts = []
+
+        async def fake_async_pg(channel, timeout=600.0):
+            captured_timeouts.append(timeout)
+            yield {"event": "heartbeat", "data": {}}
+            yield {"event": "card_added", "data": {"card_id": 7, "text": "New idea"}}
+
+        arf = AsyncRequestFactory()
+        req = arf.get("/api/whiteboard/stream_session/42/")
+
+        with patch("work_organisation.events.subscribe_pg_events_async", side_effect=fake_async_pg):
+            resp = stream_session_events(req, session_id=42)
+            self.assertTrue(resp.is_async)
+            chunks = []
+            async for part in resp.streaming_content:
+                chunks.append(part.decode("utf-8") if isinstance(part, bytes) else part)
+            body = "".join(chunks)
+
+        self.assertEqual(captured_timeouts, [600.0])
+        self.assertIn("event: connected", body)
+        self.assertIn(": keepalive", body)
+        self.assertIn("event: card_added", body)
+        self.assertIn("New idea", body)
+
+    def test_stream_llm_response_streams_incremental_chunks(self):
+        from django.test import RequestFactory
+        from .api import TokenStreamRequestSchema, stream_llm_response
+
+        rf = RequestFactory()
+        req = rf.post("/api/whiteboard/stream_response/")
+        payload = TokenStreamRequestSchema(prompt="Summarize board", max_new_tokens=64)
+
+        def fake_generate(messages, max_new_tokens=64, on_chunk=None, should_cancel=None):
+            self.assertIsNotNone(on_chunk)
+            self.assertIsNotNone(should_cancel)
+            on_chunk("Cluster A ")
+            on_chunk("focuses on latency.")
+            return ["Cluster A focuses on latency."]
+
+        with patch("llm_api.apps.service_registry") as mock_reg:
+            mock_reg.ai_service.generate_response2.side_effect = fake_generate
+            mock_reg.ai_service.clean_response.side_effect = lambda s: s
+            resp = stream_llm_response(req, payload)
+            body = b"".join(resp.streaming_content).decode("utf-8")
+
+        self.assertIn('"token": "Cluster A "', body)
+        self.assertIn('"token": "focuses on latency."', body)
+        self.assertIn('"done": true', body)
+
+
+

@@ -7,7 +7,11 @@ from django.shortcuts import get_object_or_404
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from .models import Project, Workshop, WorkshopSession, WhiteboardCard, WhiteboardCluster, ConversationMember
-from .events import stream_whiteboard_events, publish_whiteboard_event
+from .events import (
+    publish_whiteboard_event,
+    stream_whiteboard_events,
+    stream_whiteboard_events_async,
+)
 from .clustering import cluster_whiteboard_cards, extract_causal_factors_from_session, export_whiteboard_markdown_summary
 
 logger = logging.getLogger(__name__)
@@ -362,41 +366,86 @@ def get_session_detail(request, session_id: int):
 def stream_session_events(request, session_id: int):
     """
     Real-time Datastar SSE endpoint for synchronized canvas mutations.
+    Uses native async psycopg LISTEN under Granian ASGI and sync LISTEN under WSGI.
     """
     from metacognition.datastar import DatastarSSE
 
-    return DatastarSSE.streaming_response(request, lambda: stream_whiteboard_events(session_id))
+    return DatastarSSE.streaming_response(
+        request,
+        lambda: stream_whiteboard_events(session_id),
+        lambda: stream_whiteboard_events_async(session_id),
+    )
 
 
 @router.post("/stream_response/", auth=None)
 def stream_llm_response(request, payload: TokenStreamRequestSchema):
     """
-    ASGI/Ninja token streaming endpoint providing progressive generation chunks.
+    True incremental token streaming endpoint using WS53 OpenAI SSE streaming
+    (`on_chunk` callback + background producer thread + cancellation on client disconnect).
     """
+    import queue
+    import threading
+    from llm_api.ai_service import GenerationCancelledError
     from llm_api.apps import service_registry
+    from metacognition.datastar import DatastarSSE
 
     def token_generator():
         messages = [
             {"role": "system", "content": payload.system_prompt},
-            {"role": "user", "content": payload.prompt}
+            {"role": "user", "content": payload.prompt},
         ]
         ai_service = service_registry.ai_service
-        try:
-            [raw_response] = ai_service.generate_response2(
-                messages,
-                max_new_tokens=payload.max_new_tokens
-            )
-            clean_text = ai_service.clean_response(raw_response)
-            
-            words = clean_text.split(" ")
-            for w in words:
-                yield f"data: {json.dumps({'token': w + ' '})}\n\n"
-            yield f"data: {json.dumps({'done': True, 'full_text': clean_text})}\n\n"
-        except Exception as e:
-            logger.error(f"Error streaming LLM tokens: {e}")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        chunk_queue: queue.Queue = queue.Queue()
+        cancel_event = threading.Event()
+        sentinel = object()
 
-    from metacognition.datastar import DatastarSSE
+        def _producer():
+            try:
+                [raw_response] = ai_service.generate_response2(
+                    messages,
+                    max_new_tokens=payload.max_new_tokens,
+                    on_chunk=lambda delta: chunk_queue.put(("chunk", delta)),
+                    should_cancel=cancel_event.is_set,
+                )
+                clean_text = ai_service.clean_response(raw_response)
+                chunk_queue.put(("done", clean_text))
+            except GenerationCancelledError as cancel_exc:
+                chunk_queue.put(("cancelled", cancel_exc.partial_text))
+            except Exception as e:
+                logger.error(f"Error streaming LLM tokens: {e}")
+                chunk_queue.put(("error", str(e)))
+            finally:
+                chunk_queue.put((sentinel, None))
+
+        worker = threading.Thread(target=_producer, daemon=True)
+        worker.start()
+
+        emitted_any = False
+        try:
+            while True:
+                try:
+                    kind, val = chunk_queue.get(timeout=15.0)
+                except queue.Empty:
+                    yield DatastarSSE.keepalive()
+                    continue
+
+                if kind is sentinel:
+                    break
+                if kind == "chunk" and val:
+                    emitted_any = True
+                    yield f"data: {json.dumps({'token': val})}\n\n"
+                elif kind == "done":
+                    # Fallback if a mock/non-streaming backend returned text without calling on_chunk
+                    if not emitted_any and val:
+                        yield f"data: {json.dumps({'token': val})}\n\n"
+                    yield f"data: {json.dumps({'done': True, 'full_text': val})}\n\n"
+                elif kind == "cancelled":
+                    yield f"data: {json.dumps({'done': True, 'cancelled': True, 'full_text': val})}\n\n"
+                elif kind == "error":
+                    yield f"data: {json.dumps({'error': val})}\n\n"
+        finally:
+            cancel_event.set()
+            worker.join(timeout=2.0)
 
     return DatastarSSE.streaming_response(request, token_generator)
 

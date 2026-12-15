@@ -64,9 +64,17 @@ def _build_generation_streaming_markup(
     return (
         f'<div id="gen-stream-{run_id}" data-signals="{{isStreaming: true}}" '
         f'data-on-load="@get(\'/demo/stream_generation/?run_id={run_id}&log_id={log_id}\')">'
-        '<div class="agent-step active">'
+        '<div class="blueprint-status-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">'
+        '<div class="agent-step active" style="flex: 1; margin-bottom: 0;">'
         f'<span class="badge">{status_badge}</span>'
         f'<strong>{status_text}</strong>'
+        '</div>'
+        f'<button type="button" id="gen-stop-btn-{run_id}" class="btn-stop-blueprint" '
+        f'data-show="$isStreaming" onclick="window.cancelBlueprintRun(\'{run_id}\', this)" '
+        'title="Stop generation and keep partial output" '
+        'style="padding: 5px 12px; border-radius: 6px; border: 1px solid #ef4444; '
+        'background: rgba(239, 68, 68, 0.14); color: #f87171; font-size: 0.78rem; '
+        'font-weight: 600; cursor: pointer; white-space: nowrap;">⏹ Stop</button>'
         '</div>'
         '</div>'
     )
@@ -774,6 +782,74 @@ def _read_completed_generation_log(log_id: str) -> tuple[str, int | None, int | 
     return None
 
 
+def _read_partial_generation_snapshot(run_id: str) -> str:
+    """Reads any persisted partial-generation reconnect snapshot from RuntimeFlag."""
+    if not run_id:
+        return ""
+    from llm_api.tasks import get_partial_generation_key
+    from verbal_tasks.postgres_events import get_runtime_flag
+
+    return get_runtime_flag(get_partial_generation_key(run_id)) or ""
+
+
+def _build_partial_generation_frame(run_id: str, partial_text: str) -> str:
+    """Formats a Datastar SSE morph frame displaying in-flight partial output and a Stop button."""
+    from django.utils.html import escape
+    from metacognition.datastar import DatastarSSE
+
+    escaped = escape(partial_text)
+    frag = (
+        f'<div id="gen-stream-{run_id}">'
+        '<div class="blueprint-status-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">'
+        '<div class="agent-step active" style="flex: 1; margin-bottom: 0;">'
+        '<span class="badge">Streaming</span>'
+        '<strong>Generating response…</strong>'
+        '</div>'
+        f'<button type="button" id="gen-stop-btn-{run_id}" class="btn-stop-blueprint" '
+        f'data-show="$isStreaming" onclick="window.cancelBlueprintRun(\'{run_id}\', this)" '
+        'title="Stop generation and keep partial output" '
+        'style="padding: 5px 12px; border-radius: 6px; border: 1px solid #ef4444; '
+        'background: rgba(239, 68, 68, 0.14); color: #f87171; font-size: 0.78rem; '
+        'font-weight: 600; cursor: pointer; white-space: nowrap;">⏹ Stop</button>'
+        '</div>'
+        f'<div class="streaming-partial-output" style="white-space: pre-wrap; margin-top: 8px; line-height: 1.55;">{escaped}</div>'
+        '</div>'
+    )
+    return DatastarSSE.patch_elements(frag, selector=f"#gen-stream-{run_id}", mode="morph")
+
+
+def _build_cancelled_generation_frames(
+    run_id: str,
+    log_id: str,
+    final_text: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> list[str]:
+    """Formats the Datastar SSE frames when a generation is stopped by the user."""
+    from metacognition.datastar import DatastarSSE
+
+    html = (
+        markdown.markdown(final_text, extensions=['fenced_code', 'tables', 'nl2br', 'sane_lists'])
+        if markdown
+        else final_text
+    )
+    frames = [
+        DatastarSSE.patch_elements(
+            f'<div id="gen-stream-{run_id}" class="markdown-body">{html}</div>',
+            selector=f"#gen-stream-{run_id}",
+            mode="morph",
+        )
+    ]
+    if log_id and output_tokens is not None:
+        out_frag = f'<span id="token-out-{log_id}" style="color: var(--text-main); font-weight: 600;">{output_tokens}</span>'
+        frames.append(DatastarSSE.patch_elements(out_frag, selector=f"#token-out-{log_id}", mode="morph"))
+    if log_id and input_tokens is not None:
+        in_frag = f'<span id="token-in-{log_id}" style="color: var(--text-main); font-weight: 600;">{input_tokens}</span>'
+        frames.append(DatastarSSE.patch_elements(in_frag, selector=f"#token-in-{log_id}", mode="morph"))
+    frames.append(DatastarSSE.patch_signals({"isStreaming": False, "status": "cancelled"}))
+    return frames
+
+
 def _build_completed_generation_frames(
     run_id: str,
     log_id: str,
@@ -833,10 +909,25 @@ def stream_generation(request):
                 yield frame
             return
 
+        accumulated_partial = _read_partial_generation_snapshot(run_id)
+        if accumulated_partial:
+            yield _build_partial_generation_frame(run_id, accumulated_partial)
+
         terminal_sent = False
         for event in subscribe_pg_events_sync(channel_name, timeout=_SSE_GENERATION_TIMEOUT_SECONDS):
             event_type = event.get("event")
             data = event.get("data", {})
+
+            if event_type == "partial":
+                if data.get("use_snapshot"):
+                    accumulated_partial = _read_partial_generation_snapshot(run_id)
+                else:
+                    delta = data.get("delta", "")
+                    if delta:
+                        accumulated_partial += delta
+                if accumulated_partial:
+                    yield _build_partial_generation_frame(run_id, accumulated_partial)
+                continue
 
             if event_type == "completed":
                 persisted = _read_completed_generation_log(log_id)
@@ -847,6 +938,24 @@ def stream_generation(request):
                     input_tokens = data.get("input_tokens")
                     output_tokens = data.get("output_tokens")
                 for frame in _build_completed_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
+                    yield frame
+                terminal_sent = True
+                break
+
+            if event_type == "cancelled":
+                persisted = _read_completed_generation_log(log_id)
+                if persisted is not None:
+                    final_text, input_tokens, output_tokens = persisted
+                else:
+                    fallback = (
+                        f"{accumulated_partial}\n\n*[Stopped by user]*"
+                        if accumulated_partial
+                        else "*[Stopped by user]*"
+                    )
+                    final_text = data.get("final_response") or fallback
+                    input_tokens = data.get("input_tokens")
+                    output_tokens = data.get("output_tokens")
+                for frame in _build_cancelled_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
                     yield frame
                 terminal_sent = True
                 break
@@ -884,6 +993,7 @@ def stream_generation(request):
 
     async def async_event_generator():
         read_log_async = sync_to_async(_read_completed_generation_log, thread_sensitive=True)
+        read_snapshot_async = sync_to_async(_read_partial_generation_snapshot, thread_sensitive=True)
         check_ready_async = sync_to_async(_is_task_unclaimed_ready, thread_sensitive=True)
         yield DatastarSSE.patch_signals({
             "isStreaming": True,
@@ -897,10 +1007,25 @@ def stream_generation(request):
                 yield frame
             return
 
+        accumulated_partial = await read_snapshot_async(run_id)
+        if accumulated_partial:
+            yield _build_partial_generation_frame(run_id, accumulated_partial)
+
         terminal_sent = False
         async for event in subscribe_pg_events_async(channel_name, timeout=_SSE_GENERATION_TIMEOUT_SECONDS):
             event_type = event.get("event")
             data = event.get("data", {})
+
+            if event_type == "partial":
+                if data.get("use_snapshot"):
+                    accumulated_partial = await read_snapshot_async(run_id)
+                else:
+                    delta = data.get("delta", "")
+                    if delta:
+                        accumulated_partial += delta
+                if accumulated_partial:
+                    yield _build_partial_generation_frame(run_id, accumulated_partial)
+                continue
 
             if event_type == "completed":
                 persisted = await read_log_async(log_id)
@@ -911,6 +1036,24 @@ def stream_generation(request):
                     input_tokens = data.get("input_tokens")
                     output_tokens = data.get("output_tokens")
                 for frame in _build_completed_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
+                    yield frame
+                terminal_sent = True
+                break
+
+            if event_type == "cancelled":
+                persisted = await read_log_async(log_id)
+                if persisted is not None:
+                    final_text, input_tokens, output_tokens = persisted
+                else:
+                    fallback = (
+                        f"{accumulated_partial}\n\n*[Stopped by user]*"
+                        if accumulated_partial
+                        else "*[Stopped by user]*"
+                    )
+                    final_text = data.get("final_response") or fallback
+                    input_tokens = data.get("input_tokens")
+                    output_tokens = data.get("output_tokens")
+                for frame in _build_cancelled_generation_frames(run_id, log_id, final_text, input_tokens, output_tokens):
                     yield frame
                 terminal_sent = True
                 break

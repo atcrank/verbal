@@ -46,6 +46,7 @@
 * [2026-12-09] [Architecture/Feature] Composable Domain Packs (Seeds, Tools, Models) & Site Debadging/Theming (Status: pending) -> [20261209_composable_domain_packs_and_debadging.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_composable_domain_packs_and_debadging.md)
 * [2026-12-09] [UX/Feature] Smart Blueprint Router for Undirected Chat (Status: pending) -> [20261209_smart_blueprint_router.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_smart_blueprint_router.md)
 * [2026-12-09] [Feature/Workspace] Non-Executable Workspace Document & YAML Toolpack (Status: completed) -> [20261209_non_executable_workspace_toolpack.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_non_executable_workspace_toolpack.md)
+* [2026-12-16] [Feature/Streaming] WS53: Throttled Partial-Output Streaming, Cross-Process RuntimeFlag Stop & Work Organisation Async SSE (Status: completed) -> [../ws53_streaming_partial_output_and_stop.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws53_streaming_partial_output_and_stop.md)
 
 
 

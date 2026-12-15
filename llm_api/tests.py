@@ -3010,3 +3010,152 @@ class SystemPromptRoleHandlingTests(TestCase):
             self.assertTrue(Conversation.objects.filter(id=conv_id).exists())
 
 
+class TestWS53StreamingAndCancellation(TestCase):
+    """WS53: Verifies OpenAI SSE streaming, delta flushing, and mid-generation cancellation."""
+
+    def test_event_stopping_criteria_halts_when_set(self):
+        import threading
+        from llm_api.ai_service import _EventStoppingCriteria
+
+        ev = threading.Event()
+        criteria = _EventStoppingCriteria(ev)
+        self.assertFalse(criteria(None, None))
+        ev.set()
+        self.assertTrue(criteria(None, None))
+
+    def test_openai_chat_completions_stream_returns_sse_deltas(self):
+        from unittest.mock import patch
+        from django.test import RequestFactory
+        from llm_api.api import OpenAIChatCompletionIn, OpenAIChatMessage, openai_chat_completions
+
+        rf = RequestFactory()
+        req = rf.post("/api/llm/v1/chat/completions")
+        payload = OpenAIChatCompletionIn(
+            model="local-model",
+            messages=[OpenAIChatMessage(role="user", content="Hi")],
+            stream=True,
+        )
+
+        with patch("llm_api.api.service_registry") as mock_reg:
+            mock_reg.ai_service.model_id = "test-hf-model"
+            mock_reg._ai_service = mock_reg.ai_service
+            mock_reg.ai_service.stream_local_response.return_value = iter(["Hello", " world", "!"])
+            resp = openai_chat_completions(req, payload)
+            self.assertEqual(resp["Content-Type"], "text/event-stream")
+            self.assertEqual(resp["X-Accel-Buffering"], "no")
+            body = b"".join(resp.streaming_content).decode("utf-8")
+
+        self.assertIn('"delta": {"content": "Hello"}', body)
+        self.assertIn('"delta": {"content": " world"}', body)
+        self.assertIn('"delta": {"content": "!"}', body)
+        self.assertIn("data: [DONE]", body)
+
+    def test_consume_openai_stream_request_emits_chunks_and_cancels_midstream(self):
+        from unittest.mock import MagicMock, patch
+        from llm_api.ai_service import AIService, GenerationCancelledError
+
+        svc = AIService.__new__(AIService)
+        svc.role = "worker"
+
+        # 1. Normal SSE stream
+        sse_lines = [
+            'data: {"model":"test-m","choices":[{"delta":{"content":"Part 1 "}}]}',
+            'data: {"model":"test-m","choices":[{"delta":{"content":"Part 2"}}]}',
+            "data: [DONE]",
+        ]
+        mock_resp = MagicMock()
+        mock_resp.headers = {"Content-Type": "text/event-stream"}
+        mock_resp.iter_lines.return_value = iter(sse_lines)
+
+        chunks = []
+        with patch("llm_api.ai_service.requests.post", return_value=mock_resp), patch("llm_api.ai_service.time.sleep"):
+            text, usage, model_name = svc._consume_openai_stream_request(
+                api_url="http://127.0.0.1:8001/api/llm/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                payload={"stream": True},
+                timeout=30,
+                target_model="local-model",
+                on_chunk=chunks.append,
+                should_cancel=lambda: False,
+                return_usage=True,
+            )
+        self.assertEqual(text, "Part 1 Part 2")
+        self.assertEqual(chunks, ["Part 1 ", "Part 2"])
+        self.assertEqual(model_name, "test-m")
+        mock_resp.close.assert_called_once()
+
+        # 2. Mid-stream cancellation closes response and preserves partial_text
+        mock_resp2 = MagicMock()
+        mock_resp2.headers = {"Content-Type": "text/event-stream"}
+        mock_resp2.iter_lines.return_value = iter([
+            'data: {"choices":[{"delta":{"content":"First half "}}]}',
+            'data: {"choices":[{"delta":{"content":"Second half"}}]}',
+        ])
+        seen = []
+        cancel_after_first = lambda: len(seen) >= 1
+
+        with patch("llm_api.ai_service.requests.post", return_value=mock_resp2):
+            with self.assertRaises(GenerationCancelledError) as ctx:
+                svc._consume_openai_stream_request(
+                    api_url="http://127.0.0.1:8001/api/llm/v1/chat/completions",
+                    headers={"Content-Type": "application/json"},
+                    payload={"stream": True},
+                    timeout=30,
+                    target_model="local-model",
+                    on_chunk=seen.append,
+                    should_cancel=cancel_after_first,
+                )
+        self.assertEqual(ctx.exception.partial_text, "First half ")
+        mock_resp2.close.assert_called_once()
+
+    def test_task_generate_response_flushes_deltas_and_handles_cancellation(self):
+        from unittest.mock import patch
+        from django.test import override_settings
+        from llm_api.ai_service import GenerationCancelledError
+        from llm_api.models import PromptResponseLog
+        from llm_api.tasks import get_partial_generation_key, task_generate_response
+        from verbal_tasks.postgres_events import get_runtime_flag
+
+        log = PromptResponseLog.objects.create(
+            user_prompt="Write a long essay",
+            generated_response="",
+            input_tokens=12,
+        )
+        run_id = "ws53-test-run-cancel"
+        published = []
+
+        def fake_generate(*args, on_chunk=None, should_cancel=None, **kwargs):
+            on_chunk("Opening paragraph. ")
+            on_chunk("Second sentence.")
+            raise GenerationCancelledError(partial_text="Opening paragraph. Second sentence.")
+
+        with override_settings(LLM_STREAM_FLUSH_INTERVAL_SECONDS=0.0):
+            with patch("llm_api.apps.service_registry") as mock_reg, patch(
+                "verbal_tasks.postgres_events.publish_pg_event",
+                side_effect=lambda ch, ev, data: published.append((ch, ev, data)) or True,
+            ):
+                mock_reg.ai_service.generate_response2.side_effect = fake_generate
+                mock_reg.ai_service.clean_response.side_effect = lambda s: s.strip()
+                mock_reg.ai_service.count_conversation_tokens.return_value = 7
+
+                result = task_generate_response.func(
+                    messages=[{"role": "user", "content": "Write a long essay"}],
+                    max_new_tokens=500,
+                    user_id=None,
+                    run_id=run_id,
+                    log_id=str(log.id),
+                )
+
+        self.assertEqual(result["status"], "cancelled")
+        log.refresh_from_db()
+        self.assertIn("Opening paragraph. Second sentence.", log.generated_response)
+        self.assertIn("*[Stopped by user]*", log.generated_response)
+        # Partial events were flushed with deltas, followed by terminal cancelled event
+        event_types = [ev for _, ev, _ in published]
+        self.assertIn("partial", event_types)
+        self.assertEqual(event_types[-1], "cancelled")
+        # Partial snapshot flag is cleaned up in finally
+        self.assertIsNone(get_runtime_flag(get_partial_generation_key(run_id)))
+
+
+

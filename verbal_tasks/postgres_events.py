@@ -398,30 +398,82 @@ async def subscribe_pg_events_async(channel: str, timeout: float = 600.0) -> Asy
 # RUNTIME FLAGS (CANCELLATION & EPHEMERAL STATE)
 # ==========================================
 
+def _is_db_access_unavailable(exc: Exception) -> bool:
+    """Returns True when DB access is unavailable (e.g., pre-migration or SimpleTestCase)."""
+    from django.db import DatabaseError
+    if isinstance(exc, DatabaseError):
+        return True
+    return exc.__class__.__name__ == "DatabaseOperationForbidden"
+
+
 def set_runtime_flag(key: str, value: str = "1", ttl: int = 600) -> None:
     """
     Sets an ephemeral runtime flag with an expiration time.
-    Replaces Redis key-value storage for cancellation flags.
+    Persists to PostgreSQL (RuntimeFlag) so separate web and worker processes share state,
+    with an in-process fallback when DB access is unavailable (e.g., SimpleTestCase).
     """
-    expires_at = time.time() + ttl
+    from datetime import timedelta
+    from django.utils import timezone
+
+    key_str = str(key)
+    val_str = str(value)
+    expires_at_ts = time.time() + ttl
     with _runtime_flags_lock:
-        _runtime_flags[str(key)] = {
-            "value": value,
-            "expires_at": expires_at
+        _runtime_flags[key_str] = {
+            "value": val_str,
+            "expires_at": expires_at_ts,
         }
-    logger.debug(f"Runtime flag set: '{key}' (expires in {ttl}s)")
+
+    try:
+        from verbal_tasks.models import RuntimeFlag
+
+        RuntimeFlag.objects.update_or_create(
+            key=key_str,
+            defaults={
+                "value": val_str,
+                "expires_at": timezone.now() + timedelta(seconds=ttl),
+            },
+        )
+    except Exception as e:
+        if _is_db_access_unavailable(e):
+            logger.debug(f"RuntimeFlag DB unavailable on set('{key_str}'); using in-process store: {e}")
+        else:
+            raise
+    logger.debug(f"Runtime flag set: '{key_str}' (expires in {ttl}s)")
 
 
 def get_runtime_flag(key: str) -> Optional[str]:
     """
     Retrieves a runtime flag if set and not expired.
+    Reads from PostgreSQL (RuntimeFlag) for cross-process visibility, falling back
+    to the in-process dict only when DB access is unavailable.
     """
+    from django.utils import timezone
+
+    key_str = str(key)
+    try:
+        from verbal_tasks.models import RuntimeFlag
+
+        row = RuntimeFlag.objects.filter(key=key_str).first()
+        if row is None:
+            return None
+        if row.expires_at <= timezone.now():
+            RuntimeFlag.objects.filter(key=key_str).delete()
+            with _runtime_flags_lock:
+                _runtime_flags.pop(key_str, None)
+            return None
+        return row.value
+    except Exception as e:
+        if not _is_db_access_unavailable(e):
+            raise
+        logger.debug(f"RuntimeFlag DB unavailable on get('{key_str}'); using in-process store: {e}")
+
     with _runtime_flags_lock:
-        entry = _runtime_flags.get(str(key))
+        entry = _runtime_flags.get(key_str)
         if not entry:
             return None
         if time.time() > entry["expires_at"]:
-            _runtime_flags.pop(str(key), None)
+            _runtime_flags.pop(key_str, None)
             return None
         return entry["value"]
 
@@ -435,7 +487,18 @@ def is_runtime_flag_set(key: str) -> bool:
 
 def clear_runtime_flag(key: str) -> None:
     """
-    Clears a runtime flag.
+    Clears a runtime flag from both PostgreSQL and the in-process store.
     """
+    key_str = str(key)
     with _runtime_flags_lock:
-        _runtime_flags.pop(str(key), None)
+        _runtime_flags.pop(key_str, None)
+
+    try:
+        from verbal_tasks.models import RuntimeFlag
+
+        RuntimeFlag.objects.filter(key=key_str).delete()
+    except Exception as e:
+        if _is_db_access_unavailable(e):
+            logger.debug(f"RuntimeFlag DB unavailable on clear('{key_str}'): {e}")
+        else:
+            raise

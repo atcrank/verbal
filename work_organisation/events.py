@@ -1,11 +1,12 @@
 import json
 import logging
 import time
-from typing import Generator, Optional
+from typing import AsyncGenerator, Generator, Optional
 from django.conf import settings
 
 from verbal_tasks.postgres_events import (
     publish_pg_event,
+    subscribe_pg_events_async,
     subscribe_pg_events_sync,
 )
 
@@ -44,9 +45,10 @@ def format_datastar_sse(event_type: str, data: dict, fragment_html: Optional[str
     return "\n".join(lines)
 
 
-def stream_whiteboard_events(session_id: str | int, timeout: int = 30) -> Generator[str, None, None]:
+def stream_whiteboard_events(session_id: str | int, timeout: float = 600.0) -> Generator[str, None, None]:
     """
-    Generator that yields real-time SSE events for a whiteboard session over PostgreSQL notifications.
+    Synchronous generator yielding real-time SSE events for a whiteboard session
+    over PostgreSQL LISTEN/NOTIFY (WSGI fallback).
     """
     channel = get_whiteboard_channel(session_id)
 
@@ -57,7 +59,7 @@ def stream_whiteboard_events(session_id: str | int, timeout: int = 30) -> Genera
         for event in subscribe_pg_events_sync(channel, timeout=timeout):
             event_type = event.get("event", "message")
             if event_type == "heartbeat":
-                yield ": heartbeat\n\n"
+                yield ": keepalive\n\n"
                 continue
 
             event_data = event.get("data", {})
@@ -67,3 +69,31 @@ def stream_whiteboard_events(session_id: str | int, timeout: int = 30) -> Genera
         logger.debug(f"Whiteboard SSE stream closed for session {session_id}")
     except Exception as e:
         logger.error(f"Whiteboard SSE stream error for session {session_id}: {e}")
+
+
+async def stream_whiteboard_events_async(
+    session_id: str | int,
+    timeout: float = 600.0,
+) -> AsyncGenerator[str, None]:
+    """
+    Native async generator yielding real-time SSE events for a whiteboard session
+    over async psycopg LISTEN/NOTIFY (prevents Granian ASGI full-stream buffering).
+    """
+    channel = get_whiteboard_channel(session_id)
+
+    yield format_datastar_sse("connected", {"session_id": str(session_id), "status": "active"})
+
+    try:
+        async for event in subscribe_pg_events_async(channel, timeout=timeout):
+            event_type = event.get("event", "message")
+            if event_type == "heartbeat":
+                yield ": keepalive\n\n"
+                continue
+
+            event_data = event.get("data", {})
+            yield format_datastar_sse(event_type, event_data)
+
+    except GeneratorExit:
+        logger.debug(f"Async whiteboard SSE stream closed for session {session_id}")
+    except Exception as e:
+        logger.error(f"Async whiteboard SSE stream error for session {session_id}: {e}")

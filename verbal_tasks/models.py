@@ -280,3 +280,21 @@ class ScheduledTask(models.Model):
 
         logger.info(f"Triggered ScheduledTask '{self.name}' (Task ID: {task_result.id})")
         return record
+
+
+class RuntimeFlag(models.Model):
+    """
+    PostgreSQL-backed ephemeral key-value flag shared across web and worker processes
+    (used for cross-process run cancellation tokens and partial-stream reconnect snapshots).
+    """
+    key = models.CharField(max_length=255, primary_key=True)
+    value = models.TextField(default="", blank=True)
+    expires_at = models.DateTimeField(db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+    def __str__(self) -> str:
+        return f"RuntimeFlag({self.key})"
+

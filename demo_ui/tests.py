@@ -1103,4 +1103,66 @@ class WS48SSEStreamingAndLogGroupingTests(TestCase):
         self.assertEqual(assistant_msgs, [])
 
 
+class WS53PartialStreamingAndStopTests(TestCase):
+    """WS53: Verifies partial delta SSE accumulation, Stop button markup, and cancellation rendering."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        self.user = get_user_model().objects.create_user(username="ws53_tester", password="pw")
+        self.client.force_login(self.user)
+
+    def test_generation_streaming_markup_includes_stop_button(self):
+        from demo_ui.views import _build_generation_streaming_markup
+
+        html = _build_generation_streaming_markup("run-abc", 42)
+        self.assertIn('id="gen-stop-btn-run-abc"', html)
+        self.assertIn("window.cancelBlueprintRun('run-abc', this)", html)
+
+    async def test_stream_generation_async_accumulates_partial_deltas_and_handles_cancel(self):
+        from asgiref.sync import sync_to_async
+        from django.test import AsyncRequestFactory
+        from demo_ui.views import stream_generation
+
+        conv = await sync_to_async(Conversation.objects.create)(user=self.user, title="WS53 Stream")
+        log = await sync_to_async(PromptResponseLog.objects.create)(
+            user=self.user,
+            conversation=conv,
+            user_prompt="Explain relativity",
+            generated_response="",
+            input_tokens=10,
+            output_tokens=0,
+        )
+
+        async def fake_async_events(channel, timeout=30.0):
+            yield {"event": "partial", "data": {"delta": "Einstein showed ", "run_id": "run-ws53"}}
+            yield {"event": "partial", "data": {"delta": "that spacetime curves.", "run_id": "run-ws53"}}
+            yield {
+                "event": "cancelled",
+                "data": {
+                    "final_response": "Einstein showed that spacetime curves.\n\n*[Stopped by user]*",
+                    "input_tokens": 10,
+                    "output_tokens": 6,
+                },
+            }
+
+        arf = AsyncRequestFactory()
+        asgi_req = arf.get(f"/demo/stream_generation/?run_id=run-ws53&log_id={log.id}")
+        asgi_req.user = self.user
+
+        with patch("demo_ui.views.subscribe_pg_events_async", side_effect=fake_async_events):
+            resp = stream_generation(asgi_req)
+            chunks = []
+            async for part in resp.streaming_content:
+                chunks.append(part.decode("utf-8") if isinstance(part, bytes) else part)
+            body = "".join(chunks)
+
+        self.assertIn("Einstein showed ", body)
+        self.assertIn("Einstein showed that spacetime curves.", body)
+        self.assertIn('id="gen-stop-btn-run-ws53"', body)
+        self.assertIn("Stopped by user", body)
+        self.assertIn('"status": "cancelled"', body)
+        self.assertIn('"isStreaming": false', body)
+
+
+
 

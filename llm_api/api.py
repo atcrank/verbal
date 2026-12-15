@@ -316,6 +316,7 @@ class OpenAIChatCompletionIn(Schema):
     temperature: typing.Optional[float] = 0.7
     max_tokens: typing.Optional[int] = 1024
     n: typing.Optional[int] = 1
+    stream: typing.Optional[bool] = False
     response_format: typing.Optional[OpenAIResponseFormat] = None
 
 class RegexCandidate(BaseModel):
@@ -615,6 +616,44 @@ def openai_chat_completions(request, payload: OpenAIChatCompletionIn):
                 choices.append({"message": {"role": "assistant", "content": content}})
                 
             return JsonResponse({"model": resolved_model, "choices": choices})
+        elif payload.stream:
+            from django.http import StreamingHttpResponse
+            import threading
+
+            cancel_event = threading.Event()
+
+            def _sse_stream():
+                try:
+                    for chunk in service_registry.ai_service.stream_local_response(
+                        messages=messages,
+                        max_new_tokens=max_tokens,
+                        temperature=payload.temperature if payload.temperature is not None else 0.7,
+                        cancel_event=cancel_event,
+                    ):
+                        frame = {
+                            "model": resolved_model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": chunk},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(frame)}\n\n"
+                    done_frame = {
+                        "model": resolved_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(done_frame)}\n\n"
+                    yield "data: [DONE]\n\n"
+                finally:
+                    cancel_event.set()
+
+            resp = StreamingHttpResponse(_sse_stream(), content_type="text/event-stream")
+            resp["Cache-Control"] = "no-cache"
+            resp["X-Accel-Buffering"] = "no"
+            return resp
         else:
             results = service_registry.ai_service.generate_response2(
                 messages=messages,
