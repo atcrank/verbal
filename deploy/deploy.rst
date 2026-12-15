@@ -441,6 +441,21 @@ If deploying to an internal test or staging host where trusted CA certificates a
 
    fab setup-nginx-and-ssl --domain=reason.local
 
+Localhost-Only Mode (``--localhost-only``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To restrict Nginx so the application is reachable **only** from the local host (binding ports 80 and 443 strictly to ``127.0.0.1`` and ``[::1]``, rejecting external hostnames on both HTTP and HTTPS via ``ssl_reject_handshake on;``, and restarting Nginx to release wildcard sockets):
+
+.. code-block:: bash
+
+   # During initial bootstrap:
+   fab setup-all -H localhost --localhost-only
+
+   # Or to reconfigure Nginx on an existing server:
+   fab setup-nginx-and-ssl -H user@host --localhost-only
+
+You can also enable this persistently in ``.env.deploy`` via ``REASON_LOCALHOST_ONLY=true``.
+
 
 6. Troubleshooting & Failure Modes
 ----------------------------------

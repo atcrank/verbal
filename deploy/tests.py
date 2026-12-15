@@ -2150,6 +2150,134 @@ class TestWS45SystemdRoleAndTelemetryHardening(SimpleTestCase):
         self.assertNotIn("expandable_segments", units["reason-inference.service"])
 
 
+class TestLocalhostOnlyNginxOption(SimpleTestCase):
+    """Verifies the --localhost-only / REASON_LOCALHOST_ONLY Nginx binding option."""
+
+    def test_generate_nginx_conf_localhost_only_binds_loopback_and_rejects_domain(self):
+        """When localhost_only=True, Nginx binds strictly to 127.0.0.1/[::1] and rejects external hostnames."""
+        conf = generate_nginx_conf(
+            domain="reason.andrew.com",
+            ssl_cert_path="/srv/reason/ssl/reason.andrew.com.crt",
+            ssl_key_path="/srv/reason/ssl/reason.andrew.com.key",
+            static_dir="/srv/reason/public/static",
+            media_dir="/srv/reason/public/media",
+            granian_port=8008,
+            localhost_only=True,
+        )
+
+        # Loopback-only listeners for both HTTP and HTTPS (including catch-all default_servers)
+        self.assertIn("listen 127.0.0.1:80 default_server;", conf)
+        self.assertIn("listen [::1]:80 default_server;", conf)
+        self.assertIn("listen 127.0.0.1:80;", conf)
+        self.assertIn("listen [::1]:80;", conf)
+        self.assertIn("listen 127.0.0.1:443 ssl default_server;", conf)
+        self.assertIn("listen [::1]:443 ssl default_server;", conf)
+        self.assertIn("ssl_reject_handshake on;", conf)
+        self.assertIn("listen 127.0.0.1:443 ssl http2;", conf)
+        self.assertIn("listen [::1]:443 ssl http2;", conf)
+
+        # No wildcard listeners
+        self.assertNotIn("listen 80", conf)
+        self.assertNotIn("listen [::]:80", conf)
+        self.assertNotIn("listen 443", conf)
+        self.assertNotIn("listen [::]:443", conf)
+
+        # Only localhost / 127.0.0.1 served; no external domain in server_name or redirect
+        self.assertIn("server_name localhost 127.0.0.1;", conf)
+        self.assertNotIn("server_name reason.andrew.com", conf)
+        self.assertIn("return 301 https://localhost$request_uri;", conf)
+        self.assertNotIn("return 301 https://reason.andrew.com$request_uri;", conf)
+
+    def test_is_localhost_only_enabled_flag_and_env_precedence(self):
+        """Verifies CLI flag and REASON_LOCALHOST_ONLY env var resolution."""
+        from deploy.fabric_deploy import is_localhost_only_enabled
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("REASON_LOCALHOST_ONLY", None)
+            self.assertFalse(is_localhost_only_enabled(False))
+            self.assertTrue(is_localhost_only_enabled(True))
+            self.assertTrue(is_localhost_only_enabled("true"))
+            self.assertTrue(is_localhost_only_enabled("1"))
+            self.assertFalse(is_localhost_only_enabled("false"))
+
+        with patch.dict(os.environ, {"REASON_LOCALHOST_ONLY": "true"}, clear=False):
+            self.assertTrue(is_localhost_only_enabled(False))
+            self.assertFalse(is_localhost_only_enabled("false"))
+            self.assertFalse(is_localhost_only_enabled("0"))
+
+    def test_setup_tasks_expose_localhost_only_parameter_defaulting_false(self):
+        """Ensures setup_nginx_and_ssl and setup_all expose localhost_only=False."""
+        import inspect
+        from deploy.fabric_deploy import setup_all, setup_nginx_and_ssl
+
+        for fn in (setup_nginx_and_ssl, setup_all):
+            sig = inspect.signature(fn)
+            self.assertIn("localhost_only", sig.parameters)
+            self.assertFalse(sig.parameters["localhost_only"].default)
+
+    @patch.dict(os.environ, {"REASON_LOCALHOST_ONLY": "false"}, clear=False)
+    @patch("deploy.fabric_deploy.ensure_sudo")
+    @patch("deploy.fabric_deploy.write_sudo_file")
+    @patch("deploy.fabric_deploy.sudo_bash")
+    def test_setup_nginx_and_ssl_localhost_only_writes_loopback_conf_and_restarts(
+        self, mock_bash, mock_write, mock_sudo_check
+    ):
+        """Verifies setup_nginx_and_ssl(localhost_only=True) writes loopback config and restarts Nginx."""
+        from deploy.fabric_deploy import setup_nginx_and_ssl
+
+        c = create_mock_context()
+        c.sudo.return_value = MagicMock(ok=True, failed=False)
+        mock_bash.return_value = MagicMock(ok=True)
+
+        setup_nginx_and_ssl(c, localhost_only=True)
+
+        written_conf = mock_write.call_args[0][2]
+        self.assertIn("listen 127.0.0.1:443 ssl http2;", written_conf)
+        self.assertIn("ssl_reject_handshake on;", written_conf)
+        self.assertNotIn("listen 443 ssl http2;", written_conf)
+
+        sudo_calls = [str(call) for call in c.sudo.call_args_list]
+        self.assertTrue(any("systemctl restart nginx" in call for call in sudo_calls))
+
+    @patch.dict(os.environ, {"REASON_LOCALHOST_ONLY": "true"}, clear=False)
+    @patch("deploy.fabric_deploy.ensure_sudo")
+    @patch("deploy.fabric_deploy.write_sudo_file")
+    @patch("deploy.fabric_deploy.sudo_bash")
+    def test_setup_nginx_and_ssl_honors_env_var(self, mock_bash, mock_write, mock_sudo_check):
+        """Verifies REASON_LOCALHOST_ONLY=true activates loopback-only config without CLI flag."""
+        from deploy.fabric_deploy import setup_nginx_and_ssl
+
+        c = create_mock_context()
+        c.sudo.return_value = MagicMock(ok=True, failed=False)
+        mock_bash.return_value = MagicMock(ok=True)
+
+        setup_nginx_and_ssl(c)
+
+        written_conf = mock_write.call_args[0][2]
+        self.assertIn("listen 127.0.0.1:80 default_server;", written_conf)
+        self.assertIn("listen 127.0.0.1:443 ssl default_server;", written_conf)
+
+    @patch("deploy.fabric_deploy.ensure_sudo")
+    @patch("deploy.fabric_deploy.preflight_check")
+    @patch("deploy.fabric_deploy.provision_system")
+    @patch("deploy.fabric_deploy.setup_nginx_and_ssl")
+    @patch("deploy.fabric_deploy.setup_systemd")
+    @patch("deploy.fabric_deploy.deploy")
+    def test_setup_all_forwards_localhost_only_to_nginx(
+        self, mock_deploy, mock_systemd, mock_nginx, mock_provision, mock_preflight, mock_sudo
+    ):
+        """Verifies setup_all forwards localhost_only=True to setup_nginx_and_ssl."""
+        from deploy.fabric_deploy import setup_all
+
+        c = create_mock_context()
+        setup_all(c, localhost_only=True, skip="sync_env")
+
+        mock_nginx.assert_called_once_with(
+            c, domain=None, remove_default_site=True, localhost_only=True
+        )
+
+
+
 
 
 
