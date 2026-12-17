@@ -218,6 +218,15 @@ WSGI_APPLICATION = "verbal_config.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
+_DB_OPTIONS = {
+    "application_name": f"reason-{VERBAL_ROLE}",
+    "connect_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT", "5")),
+}
+if os.environ.get("DB_SSLMODE"):
+    _DB_OPTIONS["sslmode"] = os.environ["DB_SSLMODE"]
+if os.environ.get("DB_SSLROOTCERT"):
+    _DB_OPTIONS["sslrootcert"] = os.environ["DB_SSLROOTCERT"]
+
 DATABASES = {
     "default": {
         "ENGINE": os.environ.get("DB_ENGINE", "django.db.backends.postgresql"),
@@ -230,12 +239,13 @@ DATABASES = {
         "PORT": os.environ.get("WS54_DB_PORT", "5434"),
         "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "0")),
         "CONN_HEALTH_CHECKS": True,
-        "OPTIONS": {
-            "application_name": f"reason-{VERBAL_ROLE}",
-            "connect_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT", "5")),
-        },
+        "OPTIONS": _DB_OPTIONS,
     }
 }
+
+# WS54 cluster identity & inter-node HMAC secret (optional on single-install)
+REASON_NODE_ID = os.environ.get("REASON_NODE_ID", "")
+REASON_CLUSTER_SECRET = os.environ.get("REASON_CLUSTER_SECRET", "")
 
 
 # Password validation

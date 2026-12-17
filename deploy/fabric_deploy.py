@@ -2869,6 +2869,109 @@ def setup_all(
     print("🏁 Complete server bootstrap finished!")
 
 
+@task
+def provision_cluster_db_tls(
+    c,
+    principal_host="j3455.local",
+    principal_ip="",
+    allowed_cidr="192.168.1.0/24",
+    worker_role="reason_worker",
+    worker_password="",
+    ssl_dir="/etc/reason/ssl",
+    db_name="verbal_db_ws54_50f728a",
+):
+    """
+    WS54 Phase 5: Provisions private CA + SAN server TLS certs, strict hostssl pg_hba.conf,
+    and a least-privilege DML-only `reason_worker` PostgreSQL role on the Principal host.
+    """
+    from deploy.cluster_deploy import (
+        build_pg_hba_cluster_snippet,
+        build_self_signed_tls_commands,
+        build_worker_role_sql,
+    )
+
+    if not worker_password:
+        raise ValueError("Provide worker_password=<secret> (at least 8 chars) to provision reason_worker.")
+
+    cidrs = [part.strip() for part in allowed_cidr.split(",") if part.strip()]
+    tls_cmds = build_self_signed_tls_commands(
+        ssl_dir=ssl_dir,
+        principal_host=principal_host,
+        principal_ip=principal_ip or None,
+    )
+    hba_snippet = build_pg_hba_cluster_snippet(
+        cidrs,
+        worker_role=worker_role,
+        db_name=db_name,
+    )
+    role_sql = build_worker_role_sql(
+        worker_role=worker_role,
+        worker_password=worker_password,
+        db_name=db_name,
+    )
+
+    print(f"🔐 [WS54] Provisioning TLS certs in {ssl_dir} for {principal_host}...")
+    sudo_bash(c, tls_cmds)
+    sudo_bash(c, f"cat <<'EOF' > {ssl_dir}/pg_hba.ws54.conf\n{hba_snippet}EOF\nchmod 640 {ssl_dir}/pg_hba.ws54.conf")
+    sudo_bash(
+        c,
+        f"docker exec -i verbal_db_ws54 psql -v ON_ERROR_STOP=1 -U verbal_user -d {db_name} <<'SQL'\n{role_sql}SQL",
+    )
+    print(f"✅ [WS54] Provisioned TLS certs + least-privilege role '{worker_role}' on {principal_host}.")
+
+
+@task
+def render_peer_node_profile(
+    c,
+    node_id,
+    principal_host,
+    db_port=5434,
+    db_name="verbal_db_ws54_50f728a",
+    db_user="reason_worker",
+    db_password="",
+    cluster_secret="",
+    sslmode="verify-full",
+    sslrootcert="/etc/reason/ssl/ca.crt",
+    web_base_url="",
+    api_base_url="",
+):
+    """
+    WS54 Phase 5: Writes `.env.node.<node_id>` and a peer-only `reason-docker.service`
+    (no duplicate local Postgres container) on a remote compute node.
+    """
+    from deploy.cluster_deploy import build_peer_docker_unit, build_peer_env_content
+
+    env_content = build_peer_env_content(
+        node_id=node_id,
+        principal_host=principal_host,
+        db_port=int(db_port),
+        db_name=db_name,
+        db_user=db_user,
+        db_password=db_password,
+        cluster_secret=cluster_secret,
+        sslmode=sslmode,
+        sslrootcert=sslrootcert,
+        web_base_url=web_base_url,
+        api_base_url=api_base_url,
+    )
+    peer_unit = build_peer_docker_unit(
+        app_dir=APP_DIR,
+        env_app_file=f"{APP_DIR}/.env.node.{node_id}",
+        env_app_secrets=f"{APP_DIR}/.env.secrets",
+        env_app_prod=f"{APP_DIR}/.env.production",
+    )
+
+    sudo_bash(
+        c,
+        f"cat <<'EOF' > {APP_DIR}/.env.node.{node_id}\n{env_content}EOF\nchmod 640 {APP_DIR}/.env.node.{node_id}",
+    )
+    sudo_bash(
+        c,
+        f"cat <<'EOF' > /etc/systemd/system/reason-docker.service\n{peer_unit}EOF\nsystemctl daemon-reload",
+    )
+    print(f"✅ [WS54] Rendered peer profile .env.node.{node_id} and peer-only reason-docker.service.")
+
+
 if __name__ == "__main__":
     import sys
     task_name = sys.argv[1] if len(sys.argv) > 1 else "setup-all"
@@ -2913,6 +3016,10 @@ if __name__ == "__main__":
         "build_llamacpp": build_llamacpp,
         "logs": logs,
         "deploy": deploy,
+        "provision-cluster-db-tls": provision_cluster_db_tls,
+        "provision_cluster_db_tls": provision_cluster_db_tls,
+        "render-peer-node-profile": render_peer_node_profile,
+        "render_peer_node_profile": render_peer_node_profile,
     }
     func = task_map.get(task_name)
     if not func:

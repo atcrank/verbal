@@ -47,7 +47,7 @@
 * [2026-12-09] [UX/Feature] Smart Blueprint Router for Undirected Chat (Status: pending) -> [20261209_smart_blueprint_router.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_smart_blueprint_router.md)
 * [2026-12-09] [Feature/Workspace] Non-Executable Workspace Document & YAML Toolpack (Status: completed) -> [20261209_non_executable_workspace_toolpack.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_non_executable_workspace_toolpack.md)
 * [2026-12-16] [Feature/Streaming] WS53: Throttled Partial-Output Streaming, Cross-Process RuntimeFlag Stop & Work Organisation Async SSE (Status: completed) -> [../ws53_streaming_partial_output_and_stop.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws53_streaming_partial_output_and_stop.md)
-* [2026-12-16] [Architecture/Distributed] WS54: Distributed Multi-Node Hosting, Model-Affinity Batching & Artifact Federation (Status: proposed) -> [../ws54_distributed_hosting_and_model_batching.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws54_distributed_hosting_and_model_batching.md)
+* [2026-12-16] [Architecture/Distributed] WS54: Distributed Multi-Node Hosting, Model-Affinity Batching & Artifact Federation (Status: implemented on branch feat/distributed-hosting-and-batching) -> [../ws54_distributed_hosting_and_model_batching.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/ws54_distributed_hosting_and_model_batching.md)
 
 
 

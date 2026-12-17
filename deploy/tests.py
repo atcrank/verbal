@@ -2277,6 +2277,92 @@ class TestLocalhostOnlyNginxOption(SimpleTestCase):
         )
 
 
+class WS54ClusterDeployTests(SimpleTestCase):
+    """
+    Unit tests for WS54 Phase 5: TLS hostssl pg_hba rules, least-privilege reason_worker SQL,
+    private CA/SAN cert generation, peer .env.node.* profiles, and peer reason-docker.service.
+    """
+
+    def test_pg_hba_cluster_snippet_enforces_hostssl_and_rejects_plaintext(self):
+        from deploy.cluster_deploy import build_pg_hba_cluster_snippet
+
+        hba = build_pg_hba_cluster_snippet(
+            ["192.168.1.0/24", "10.8.0.0/24"],
+            worker_role="reason_worker",
+            db_name="verbal_db_ws54_50f728a",
+        )
+        self.assertIn("hostnossl all", hba)
+        self.assertIn("reject", hba)
+        self.assertIn("hostssl verbal_db_ws54_50f728a", hba)
+        self.assertIn("192.168.1.0/24", hba)
+        self.assertIn("10.8.0.0/24", hba)
+        self.assertIn("scram-sha-256", hba)
+
+        with self.assertRaises(ValueError):
+            build_pg_hba_cluster_snippet([])
+        with self.assertRaises(ValueError):
+            build_pg_hba_cluster_snippet(["not-a-cidr"])
+
+    def test_worker_role_sql_is_dml_only_and_rejects_invalid_identifiers(self):
+        from deploy.cluster_deploy import build_worker_role_sql
+
+        sql = build_worker_role_sql(
+            worker_role="reason_worker",
+            worker_password="strong-trial-password-123",
+            db_name="verbal_db_ws54_50f728a",
+        )
+        self.assertIn("NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT LOGIN", sql)
+        self.assertIn("REVOKE CREATE ON SCHEMA public FROM reason_worker", sql)
+        self.assertIn("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO reason_worker", sql)
+        self.assertNotIn("SUPERUSER ", sql.replace("NOSUPERUSER ", ""))
+
+        with self.assertRaises(ValueError):
+            build_worker_role_sql(worker_role="bad;role", worker_password="strong-trial-password")
+        with self.assertRaises(ValueError):
+            build_worker_role_sql(worker_role="reason_worker", worker_password="short")
+
+    def test_self_signed_tls_commands_include_san_and_strict_permissions(self):
+        from deploy.cluster_deploy import build_self_signed_tls_commands
+
+        cmds = build_self_signed_tls_commands(
+            ssl_dir="/etc/reason/ssl",
+            principal_host="j3455.local",
+            principal_ip="192.168.1.115",
+        )
+        self.assertIn("subjectAltName=DNS:j3455.local,IP:192.168.1.115", cmds)
+        self.assertIn("chmod 600 /etc/reason/ssl/ca.key /etc/reason/ssl/server.key", cmds)
+        self.assertIn("chmod 644 /etc/reason/ssl/ca.crt /etc/reason/ssl/server.crt", cmds)
+
+    def test_peer_env_and_peer_docker_unit_omit_local_postgres(self):
+        from deploy.cluster_deploy import build_peer_docker_unit, build_peer_env_content
+
+        env_txt = build_peer_env_content(
+            node_id="antec",
+            principal_host="192.168.1.115",
+            db_port=5434,
+            db_password="worker-secret-password",
+            cluster_secret="cluster-hmac-secret",
+            web_base_url="https://antec.local",
+        )
+        self.assertIn("REASON_NODE_ID=antec", env_txt)
+        self.assertIn("DB_HOST=192.168.1.115", env_txt)
+        self.assertIn("WS54_DB_PORT=5434", env_txt)
+        self.assertIn("DB_USER=reason_worker", env_txt)
+        self.assertIn("DB_SSLMODE=verify-full", env_txt)
+        self.assertIn("REASON_CLUSTER_SECRET=cluster-hmac-secret", env_txt)
+
+        peer_unit = build_peer_docker_unit(
+            app_dir="/srv/reason/app",
+            env_app_file="/srv/reason/app/.env",
+            env_app_secrets="/srv/reason/app/.env.secrets",
+            env_app_prod="/srv/reason/app/.env.production",
+        )
+        self.assertIn("ExecStart=/usr/bin/docker compose up -d --no-build --pull never sandbox", peer_unit)
+        self.assertNotIn("db-ws54", peer_unit)
+        self.assertNotIn(" up -d --no-build --pull never db ", peer_unit)
+
+
+
 
 
 

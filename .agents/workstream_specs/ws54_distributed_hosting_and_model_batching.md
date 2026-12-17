@@ -1,7 +1,7 @@
 # WS54: Distributed Multi-Node Hosting, Model-Affinity Batching & Artifact Federation
 
 **Branch:** `feat/distributed-hosting-and-batching` (long-lived feature branch; not scheduled for immediate merge to `main`)  
-**Status:** Proposed Specification  
+**Status:** Phases 1–5 Implemented & Verified (awaiting multi-host LAN trials on `antec` / `rtx5000`)  
 **Related Notes:**
 - [20261026_dynamic_heterogeneous_hardware_allocation.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261026_dynamic_heterogeneous_hardware_allocation.md)
 - [20261209_composable_domain_packs_and_debadging.md](file:///home/crank/coding/antigrav/verbal/.agents/workstream_specs/notes/20261209_composable_domain_packs_and_debadging.md)
