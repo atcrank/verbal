@@ -1,0 +1,37 @@
+<div id="concierge-box-{{ log.id }}" class="ws54-concierge-banner" style="border: 1px solid #f59e0b; background: #fffbeb; color: #1f2937; border-radius: 10px; padding: 14px 16px; margin: 6px 0;">
+    <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; color: #b45309; margin-bottom: 6px;">
+        <span>⚡ GPU Busy — Cluster Concierge</span>
+        <span style="font-size: 0.85em; font-weight: 500; background: #fef3c7; padding: 2px 8px; border-radius: 999px;">
+            {{ contention.busy_model_name }} ({{ contention.busy_batch_remaining }} batch item{{ contention.busy_batch_remaining|pluralize }})
+        </span>
+    </div>
+    <p style="margin: 0 0 12px 0; line-height: 1.45;">{{ advisory }}</p>
+    <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+        {% if contention.has_mini_model %}
+        <button type="button"
+                hx-post="{% url 'demo_ui:concierge_choose' log.id %}"
+                hx-vals='{"choice": "quick_answer"}'
+                hx-target="#concierge-box-{{ log.id }}"
+                hx-swap="outerHTML"
+                style="background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 600;">
+            ⚡ Quick Answer Now (CPU Mini-Model)
+        </button>
+        {% endif %}
+        <button type="button"
+                hx-post="{% url 'demo_ui:concierge_choose' log.id %}"
+                hx-vals='{"choice": "preempt"}'
+                hx-target="#concierge-box-{{ log.id }}"
+                hx-swap="outerHTML"
+                style="background: #d97706; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 600;">
+            ⏭️ Interrupt Batch After Current Item
+        </button>
+        <button type="button"
+                hx-post="{% url 'demo_ui:concierge_choose' log.id %}"
+                hx-vals='{"choice": "queue_later"}'
+                hx-target="#concierge-box-{{ log.id }}"
+                hx-swap="outerHTML"
+                style="background: #4b5563; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 600;">
+            📥 Queue for Later &amp; Keep Moving
+        </button>
+    </div>
+</div>

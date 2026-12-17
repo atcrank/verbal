@@ -1164,5 +1164,199 @@ class WS53PartialStreamingAndStopTests(TestCase):
         self.assertIn('"isStreaming": false', body)
 
 
+class WS54ConciergePreemptionTests(TestCase):
+    """
+    Tests for WS54 Phase 4: GPU contention detection, CPU MiniModel concierge advisory,
+    and HTMX interactive preemption choices (quick_answer / preempt / queue_later).
+    """
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from llm_api.models import Conversation, LocalAIModel, SystemConfiguration
+        from verbal_tasks.models import ComputeNode, ComputeNodeStatus, TaskRecord
+
+        TaskRecord.objects.all().delete()
+        ComputeNode.objects.all().delete()
+
+        self.user = User.objects.create_user(username="ws54_concierge_user", password="pw")
+        self.client.force_login(self.user)
+        self.conv = Conversation.objects.create(user=self.user, title="Concierge Trial")
+
+        self.coding_model = LocalAIModel.objects.create(
+            name="Gemma 4 12B Coding",
+            hf_model_id="test/gemma-4-12b",
+            runner_kind=LocalAIModel.RunnerKind.LLM,
+            min_vram_mb=12000,
+        )
+        self.image_model = LocalAIModel.objects.create(
+            name="Flux Local ImageGen",
+            hf_model_id="test/flux-local",
+            runner_kind=LocalAIModel.RunnerKind.IMAGE_GEN,
+            min_vram_mb=12000,
+        )
+        cfg = SystemConfiguration.get_solo()
+        cfg.hosting_backend = SystemConfiguration.HostingBackend.PYTORCH
+        cfg.active_local_model = self.coding_model
+        cfg.save()
+
+        self.rtx5000 = ComputeNode.objects.create(
+            node_id="rtx5000",
+            hostname="rtx5000.local",
+            is_principal=True,
+            status=ComputeNodeStatus.ONLINE,
+            cuda_available=True,
+            gpu_name="Quadro RTX 5000",
+            total_vram_mb=16384.0,
+            free_vram_mb=2048.0,
+            active_model=self.image_model,
+            has_mini_model=True,
+        )
+        self.rtx5000.cached_models.set([self.coding_model, self.image_model])
+
+    def _enqueue_image_batch(self, count: int = 3):
+        from verbal_tasks.models import TaskRecord, TaskRecordStatus, TaskUrgency
+        for i in range(count):
+            TaskRecord.objects.create(
+                id=f"img-batch-{i}",
+                task_path="llm_api.tasks.task_generate_response",
+                queue_name="default",
+                status=TaskRecordStatus.RUNNING if i == 0 else TaskRecordStatus.READY,
+                target_model=self.image_model,
+                urgency=TaskUrgency.BATCH,
+                assigned_node=self.rtx5000 if i == 0 else None,
+            )
+
+    def test_detect_gpu_contention_single_gpu_vs_multi_gpu(self):
+        from verbal_tasks.concierge import detect_gpu_contention
+        from verbal_tasks.models import ComputeNode, ComputeNodeStatus
+
+        # No active image batch tasks yet -> not contended
+        status_idle = detect_gpu_contention(requested_model=self.coding_model)
+        self.assertFalse(status_idle.is_contended)
+
+        # With 3 image batch tasks running/queued on lone GPU -> contended!
+        self._enqueue_image_batch(3)
+        status_busy = detect_gpu_contention(requested_model=self.coding_model)
+        self.assertTrue(status_busy.is_contended)
+        self.assertEqual(status_busy.busy_batch_remaining, 3)
+        self.assertEqual(status_busy.busy_model_name, "Flux Local ImageGen")
+        self.assertTrue(status_busy.has_mini_model)
+
+        # Add a second idle A40 GPU -> no longer contended
+        a40 = ComputeNode.objects.create(
+            node_id="a40-vm-2",
+            status=ComputeNodeStatus.ONLINE,
+            cuda_available=True,
+            gpu_name="NVIDIA A40",
+            total_vram_mb=49152.0,
+            free_vram_mb=48000.0,
+            active_model=None,
+        )
+        a40.cached_models.set([self.coding_model])
+        self.assertFalse(detect_gpu_contention(requested_model=self.coding_model).is_contended)
+
+    def test_send_message_renders_concierge_banner_and_handles_three_choices(self):
+        from django.test import override_settings
+        from llm_api.models import PromptResponseLog
+        from verbal_tasks.models import TaskRecord, TaskUrgency
+
+        self._enqueue_image_batch(3)
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            with patch("demo_ui.views.service_registry") as mock_reg, patch(
+                "verbal_tasks.concierge.generate_mini_model_text",
+                return_value="GPU is rendering 3 Flux images. Want a quick answer now, or should I interrupt after this image?",
+            ):
+                mock_reg.ai_service.count_conversation_tokens.return_value = 12
+                resp = self.client.post(
+                    "/demo/send/",
+                    {
+                        "conversation_id": str(self.conv.id),
+                        "user_prompt": "Explain backpropagation briefly",
+                        "mode": "direct",
+                    },
+                )
+
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode("utf-8")
+            self.assertIn("Flux Local ImageGen", html)
+            self.assertIn("quick_answer", html)
+            self.assertIn("preempt", html)
+            self.assertIn("queue_later", html)
+            # No new TaskRecord enqueued yet until user chooses
+            self.assertEqual(TaskRecord.objects.filter(target_model=self.coding_model).count(), 0)
+
+            log = PromptResponseLog.objects.filter(conversation=self.conv).latest("created_at")
+
+            # Choice 1: preempt -> enqueues INTERACTIVE + preempt_batch=True
+            resp_preempt = self.client.post(
+                f"/demo/concierge/{log.id}/choose/",
+                {"choice": "preempt"},
+            )
+            self.assertEqual(resp_preempt.status_code, 200)
+            preempt_task = TaskRecord.objects.get(target_model=self.coding_model)
+            self.assertEqual(preempt_task.urgency, TaskUrgency.INTERACTIVE)
+            self.assertTrue(preempt_task.preempt_batch)
+
+            # Choice 2: queue_later on a fresh contended prompt -> enqueues BATCH + preempt_batch=False
+            with patch("demo_ui.views.service_registry") as mock_reg, patch(
+                "verbal_tasks.concierge.generate_mini_model_text",
+                return_value="Busy on Flux.",
+            ):
+                mock_reg.ai_service.count_conversation_tokens.return_value = 12
+                self.client.post(
+                    "/demo/send/",
+                    {
+                        "conversation_id": str(self.conv.id),
+                        "user_prompt": "Draft a study protocol later",
+                        "mode": "direct",
+                    },
+                )
+            log2 = PromptResponseLog.objects.filter(conversation=self.conv).latest("created_at")
+            resp_later = self.client.post(
+                f"/demo/concierge/{log2.id}/choose/",
+                {"choice": "queue_later"},
+            )
+            self.assertEqual(resp_later.status_code, 200)
+            self.assertIn("Queued for later", resp_later.content.decode("utf-8"))
+            batch_task = TaskRecord.objects.filter(
+                target_model=self.coding_model, urgency=TaskUrgency.BATCH
+            ).first()
+            self.assertIsNotNone(batch_task)
+            self.assertFalse(batch_task.preempt_batch)
+
+            # Choice 3: quick_answer -> CPU MiniModel answers immediately, zero new GPU tasks
+            with patch("demo_ui.views.service_registry") as mock_reg, patch(
+                "verbal_tasks.concierge.generate_mini_model_text",
+                return_value="Busy on Flux.",
+            ):
+                mock_reg.ai_service.count_conversation_tokens.return_value = 12
+                self.client.post(
+                    "/demo/send/",
+                    {
+                        "conversation_id": str(self.conv.id),
+                        "user_prompt": "What is 2 + 2?",
+                        "mode": "direct",
+                    },
+                )
+            log3 = PromptResponseLog.objects.filter(conversation=self.conv).latest("created_at")
+            before_count = TaskRecord.objects.count()
+            with patch(
+                "verbal_tasks.concierge.generate_mini_model_text",
+                return_value="2 + 2 equals 4 (answered by CPU Mini-Model).",
+            ):
+                resp_quick = self.client.post(
+                    f"/demo/concierge/{log3.id}/choose/",
+                    {"choice": "quick_answer"},
+                )
+            self.assertEqual(resp_quick.status_code, 200)
+            self.assertEqual(TaskRecord.objects.count(), before_count)
+            log3.refresh_from_db()
+            self.assertIn("2 + 2 equals 4", log3.generated_response)
+
+
+
 
 

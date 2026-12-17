@@ -723,19 +723,50 @@ def send_message(request):
 
         streaming_markup = _build_generation_streaming_markup(run_id, log.id)
 
-        task_generate_response.enqueue(
-            messages=messages_for_llm,
-            max_new_tokens=max_new_tokens,
-            user_id=request.user.id if request.user.is_authenticated else None,
-            run_id=run_id,
-            log_id=str(log.id),
-            parent_log_id=str(parent_log.id) if parent_log else None,
-            conversation_id=str(conversation.id),
-            rag_selections=rag_selections,
+        # WS54 Phase 4: Check GPU batch contention before enqueuing interactive chat
+        from verbal_tasks.concierge import (
+            build_concierge_advisory,
+            detect_gpu_contention,
+            save_pending_concierge_request,
         )
-        log.refresh_from_db()
-        if not log.generated_response:
-            log._streaming_markup = streaming_markup
+        contention = (
+            detect_gpu_contention()
+            if request.POST.get("bypass_concierge") != "1"
+            else None
+        )
+        if contention and contention.is_contended:
+            save_pending_concierge_request(
+                str(log.id),
+                {
+                    "messages": messages_for_llm,
+                    "max_new_tokens": max_new_tokens,
+                    "user_id": request.user.id if request.user.is_authenticated else None,
+                    "parent_log_id": str(parent_log.id) if parent_log else None,
+                    "conversation_id": str(conversation.id),
+                    "rag_selections": rag_selections,
+                    "requested_model_id": contention.requested_model_id,
+                },
+            )
+            advisory = build_concierge_advisory(contention, user_prompt)
+            log._streaming_markup = render(
+                request,
+                "demo_ui/concierge_banner.html",
+                {"log": log, "contention": contention, "advisory": advisory},
+            ).content.decode("utf-8")
+        else:
+            task_generate_response.enqueue(
+                messages=messages_for_llm,
+                max_new_tokens=max_new_tokens,
+                user_id=request.user.id if request.user.is_authenticated else None,
+                run_id=run_id,
+                log_id=str(log.id),
+                parent_log_id=str(parent_log.id) if parent_log else None,
+                conversation_id=str(conversation.id),
+                rag_selections=rag_selections,
+            )
+            log.refresh_from_db()
+            if not log.generated_response:
+                log._streaming_markup = streaming_markup
         
     # 3. Render formatting
     _prepare_log_for_display(log)
@@ -750,6 +781,44 @@ def send_message(request):
     }).content.decode('utf-8')
 
     return HttpResponse(response_html + "\n" + files_html)
+
+
+@require_POST
+def concierge_choose(request, log_id):
+    """WS54 Phase 4: Handles the user's GPU contention choice (quick_answer / preempt / queue_later)."""
+    from django.utils.html import escape
+    from verbal_tasks.concierge import dispatch_concierge_choice, load_pending_concierge_request
+
+    log = get_object_or_404(PromptResponseLog, id=log_id)
+    choice = (request.POST.get("choice") or "").strip()
+    pending = load_pending_concierge_request(str(log.id))
+    if not pending:
+        return HttpResponse(
+            '<div class="ws54-concierge-expired" style="color: #6b7280; font-style: italic;">'
+            'This concierge prompt has expired or was already handled.</div>',
+            status=410,
+        )
+
+    try:
+        outcome = dispatch_concierge_choice(choice, log=log, pending=pending)
+    except ValueError as exc:
+        return HttpResponse(f'<div style="color: #dc2626;">{escape(str(exc))}</div>', status=400)
+
+    if outcome["mode"] == "preempt":
+        return HttpResponse(_build_generation_streaming_markup(outcome["run_id"], log.id))
+
+    if outcome["mode"] == "queue_later":
+        return HttpResponse(
+            f'<div class="ws54-concierge-queued" style="border: 1px solid #94a3b8; background: #f8fafc; '
+            f'border-radius: 8px; padding: 10px 12px; color: #334155;">'
+            f'📥 <strong>Queued for later</strong> (Task <code>{escape(outcome["task_id"][:8])}</code>). '
+            f'You can continue the conversation in the interim—this response will appear when the GPU batch finishes.'
+            f'</div>'
+        )
+
+    return HttpResponse(
+        f'<div class="ws54-concierge-quick-answer">{escape(outcome["response_text"])}</div>'
+    )
 
 
 _SSE_GENERATION_TIMEOUT_SECONDS = 600.0

@@ -254,8 +254,8 @@ When the trial machines are switched on, you can grant least-privilege autonomou
 3. **On each trial node (one-time copy + lock-down):**
    ```bash
    sudo install -m 0755 deploy/reason-trial-ctl /usr/local/bin/reason-trial-ctl
-   # Narrow sudoers rule ONLY for restarting Reason systemd units:
-   echo 'reason ALL=(root) NOPASSWD: /usr/bin/systemctl start reason-*, /usr/bin/systemctl stop reason-*, /usr/bin/systemctl restart reason-*' | sudo tee /etc/sudoers.d/reason-trial
+   # Narrow sudoers rule ONLY for restarting explicit Reason systemd units (no wildcards):
+   echo 'reason-trial ALL=(root) NOPASSWD: /usr/bin/systemctl start reason-web.service, /usr/bin/systemctl stop reason-web.service, /usr/bin/systemctl restart reason-web.service, /usr/bin/systemctl start reason-worker.service, /usr/bin/systemctl stop reason-worker.service, /usr/bin/systemctl restart reason-worker.service, /usr/bin/systemctl start reason-scheduler.service, /usr/bin/systemctl stop reason-scheduler.service, /usr/bin/systemctl restart reason-scheduler.service, /usr/bin/systemctl start reason-inference.service, /usr/bin/systemctl stop reason-inference.service, /usr/bin/systemctl restart reason-inference.service' | sudo tee /etc/sudoers.d/reason-trial
    sudo chmod 0440 /etc/sudoers.d/reason-trial
    # Add forced-command key to ~reason/.ssh/authorized_keys (replace SUBNET and PUBKEY):
    # restrict,from="192.168.1.0/24",command="/usr/local/bin/reason-trial-ctl" ssh-ed25519 AAAA... reason-trial
