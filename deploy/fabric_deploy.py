@@ -762,7 +762,7 @@ WorkingDirectory={app_dir}
 EnvironmentFile=-{env_app_file}
 EnvironmentFile=-{env_app_secrets}
 EnvironmentFile=-{env_app_prod}
-ExecStart=/usr/bin/docker compose up -d --no-build --pull never db sandbox
+ExecStart=/usr/bin/docker compose --profile ws54 up -d --no-build --pull never db-ws54 sandbox
 ExecStart=-/usr/bin/docker compose --profile academic up -d --no-build --pull never grobid
 ExecStop=/usr/bin/docker compose stop
 
@@ -1879,7 +1879,7 @@ def start_backend_containers(c):
 
     # 1. Bring up core containers (ensuring sandbox image is built before startup)
     sudo_bash(c, f"cd {APP_DIR} && docker compose build sandbox", warn=True)
-    res = sudo_bash(c, f"cd {APP_DIR} && {env_prefix}docker compose {compose_env_flags}up -d db sandbox", warn=True)
+    res = sudo_bash(c, f"cd {APP_DIR} && {env_prefix}docker compose --profile ws54 {compose_env_flags}up -d db-ws54 sandbox", warn=True)
     if not res.ok:
         # Check if database container is already running before failing
         db_running = sudo_bash(c, f"docker ps -q -f name={DB_CONTAINER} -f status=running", hide=True, warn=True)

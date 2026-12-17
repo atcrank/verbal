@@ -179,7 +179,7 @@ class TestSystemdUnitsGeneration(SimpleTestCase):
         self.assertIn("Wants=reason-docker.service", service)
         self.assertIn("WantedBy=multi-user.target", service)
 
-        self.assertIn("ExecStart=/usr/bin/docker compose up -d --no-build --pull never db sandbox", docker)
+        self.assertIn("ExecStart=/usr/bin/docker compose --profile ws54 up -d --no-build --pull never db-ws54 sandbox", docker)
         self.assertIn("ExecStart=-/usr/bin/docker compose --profile academic up -d --no-build --pull never grobid", docker)
         self.assertIn("ExecStop=/usr/bin/docker compose stop", docker)
         self.assertIn("RemainAfterExit=yes", docker)
@@ -972,7 +972,7 @@ class TestStartBackendContainers(SimpleTestCase):
         start_backend_containers(c)
 
         calls = [str(call) for call in mock_sudo_bash.call_args_list]
-        self.assertTrue(any("docker compose" in cmd and "up -d db sandbox" in cmd for cmd in calls))
+        self.assertTrue(any("docker compose" in cmd and "up -d db-ws54 sandbox" in cmd for cmd in calls))
         self.assertTrue(any("docker compose" in cmd and "--profile academic up -d grobid" in cmd for cmd in calls))
         self.assertTrue(any("pg_isready" in cmd for cmd in calls))
 
@@ -988,7 +988,7 @@ class TestStartBackendContainers(SimpleTestCase):
         start_backend_containers(c)
 
         calls = [str(call) for call in mock_sudo_bash.call_args_list]
-        self.assertTrue(any("docker compose" in cmd and "up -d db sandbox" in cmd for cmd in calls))
+        self.assertTrue(any("docker compose" in cmd and "up -d db-ws54 sandbox" in cmd for cmd in calls))
         self.assertFalse(any("grobid" in cmd for cmd in calls))
         self.assertTrue(any("pg_isready" in cmd for cmd in calls))
 
@@ -1021,7 +1021,7 @@ class TestStartBackendContainers(SimpleTestCase):
         self.assertTrue(any(f"cd {APP_DIR} && " in cmd and "DB_PASSWORD=custom_secret_password_456" in cmd for cmd in calls))
         # Ensure DB_PASSWORD is not erroneously placed before 'cd'
         self.assertFalse(any(cmd.strip().startswith("DB_PASSWORD=") for cmd in calls))
-        self.assertTrue(any("docker compose" in cmd and "up -d db sandbox" in cmd for cmd in calls))
+        self.assertTrue(any("docker compose" in cmd and "up -d db-ws54 sandbox" in cmd for cmd in calls))
 
 
 class TestDjangoEnvironmentPropagation(SimpleTestCase):

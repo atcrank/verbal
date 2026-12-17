@@ -76,6 +76,116 @@ class TaskRecordStatus(models.TextChoices):
     FAILED = 'FAILED', 'Failed'
 
 
+class ComputeNodeStatus(models.TextChoices):
+    ONLINE = 'ONLINE', 'Online'
+    DRAINING = 'DRAINING', 'Draining'
+    OFFLINE = 'OFFLINE', 'Offline'
+
+
+class TaskUrgency(models.TextChoices):
+    INTERACTIVE = 'INTERACTIVE', 'Interactive'
+    BATCH = 'BATCH', 'Batch'
+
+
+class ComputeNode(models.Model):
+    """
+    Represents a host participating in the Reason compute cluster (WS54).
+    Single-install deployments auto-register a single principal ComputeNode (N = 1).
+    """
+    node_id = models.CharField(max_length=64, primary_key=True)
+    hostname = models.CharField(max_length=255, blank=True, default="")
+    web_base_url = models.URLField(
+        blank=True,
+        default="",
+        help_text="Optional URL for Admin peer links (e.g. 'https://antec.local').",
+    )
+    api_base_url = models.URLField(
+        blank=True,
+        default="",
+        help_text="Internal node API URL for authenticated artifact proxy fetches.",
+    )
+    is_principal = models.BooleanField(default=False, db_index=True)
+    status = models.CharField(
+        max_length=16,
+        choices=ComputeNodeStatus.choices,
+        default=ComputeNodeStatus.ONLINE,
+        db_index=True,
+    )
+    last_heartbeat = models.DateTimeField(default=timezone.now, db_index=True)
+    cuda_available = models.BooleanField(default=False)
+    gpu_name = models.CharField(max_length=128, blank=True, default="")
+    total_vram_mb = models.FloatField(default=0.0)
+    free_vram_mb = models.FloatField(default=0.0)
+    cpu_cores = models.PositiveIntegerField(default=1)
+    available_ram_mb = models.FloatField(default=0.0)
+    active_model = models.ForeignKey(
+        'llm_api.LocalAIModel',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='active_on_nodes',
+        help_text="Exact LocalAIModel currently loaded on this node.",
+    )
+    desired_model = models.ForeignKey(
+        'llm_api.LocalAIModel',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='desired_on_nodes',
+        help_text="Target LocalAIModel assigned by the Principal Coordinator.",
+    )
+    model_loaded_at = models.DateTimeField(null=True, blank=True)
+    has_mini_model = models.BooleanField(default=False)
+    sync_artifacts_to_principal = models.BooleanField(default=True)
+    cached_models = models.ManyToManyField(
+        'llm_api.LocalAIModel',
+        blank=True,
+        related_name='cached_on_nodes',
+        help_text="LocalAIModel records verified cached on this node's local disk.",
+    )
+    available_capabilities = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Local service/tool capabilities (e.g. ['grobid', 'sandbox', 'diffusers']).",
+    )
+
+    class Meta:
+        verbose_name = "Compute Node"
+        verbose_name_plural = "Compute Nodes"
+        ordering = ['-is_principal', 'node_id']
+
+    def __str__(self) -> str:
+        role = "Principal" if self.is_principal else "Peer"
+        return f"{self.node_id} [{role} | {self.status}]"
+
+    def is_stale(self, timeout_seconds: int = 45, now: datetime | None = None) -> bool:
+        """Returns True if this node has not heartbeated within timeout_seconds."""
+        ref = now or timezone.now()
+        return (ref - self.last_heartbeat).total_seconds() > timeout_seconds
+
+    @property
+    def hardware_summary(self) -> str:
+        if self.cuda_available and self.gpu_name:
+            return (
+                f"{self.gpu_name} ({self.free_vram_mb / 1024:.1f}/{self.total_vram_mb / 1024:.1f} GB VRAM free), "
+                f"{self.cpu_cores} cores, {self.available_ram_mb / 1024:.1f} GB RAM free"
+            )
+        return f"CPU-only ({self.cpu_cores} cores, {self.available_ram_mb / 1024:.1f} GB RAM free)"
+
+    def can_run_model(self, model) -> bool:
+        """Evaluates whether this node's hardware envelope can host the requested LocalAIModel."""
+        if model is None:
+            return True
+        min_vram = getattr(model, 'min_vram_mb', 0) or 0
+        if min_vram <= 0:
+            return True
+        if self.cuda_available and self.total_vram_mb >= min_vram:
+            return True
+        if getattr(model, 'allow_cpu_fallback', False) and self.available_ram_mb >= min_vram:
+            return True
+        return False
+
+
 class TaskRecord(models.Model):
     """
     Database record representing an enqueued, executing, or completed background task.
@@ -85,6 +195,45 @@ class TaskRecord(models.Model):
     task_path = models.CharField(max_length=255, help_text="Dotted python import path to the task function")
     queue_name = models.CharField(max_length=64, default="default", db_index=True)
     priority = models.IntegerField(default=0, db_index=True)
+    target_model = models.ForeignKey(
+        'llm_api.LocalAIModel',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='targeted_tasks',
+        db_index=True,
+        help_text="Optional exact LocalAIModel required by this task (None = any compatible active model).",
+    )
+    urgency = models.CharField(
+        max_length=16,
+        choices=TaskUrgency.choices,
+        default=TaskUrgency.BATCH,
+        db_index=True,
+    )
+    preempt_batch = models.BooleanField(
+        default=False,
+        help_text="When True on an INTERACTIVE task, requests a GPU model swap after the current item finishes.",
+    )
+    assigned_node = models.ForeignKey(
+        ComputeNode,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='assigned_tasks',
+        db_index=True,
+    )
+    lease_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Timestamp after which a RUNNING task is considered abandoned and eligible for recovery.",
+    )
+    max_attempts = models.PositiveIntegerField(default=3)
+    required_capabilities = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Local node capabilities required to run this task (e.g. ['sandbox']).",
+    )
     args_json = models.JSONField(default=list, blank=True)
     kwargs_json = models.JSONField(default=dict, blank=True)
     status = models.CharField(
@@ -116,6 +265,8 @@ class TaskRecord(models.Model):
             models.Index(fields=['status', 'queue_name', 'priority', 'enqueued_at']),
             models.Index(fields=['status', 'run_after']),
             models.Index(fields=['status', 'enqueued_at']),
+            models.Index(fields=['status', 'target_model', 'urgency', 'priority', 'enqueued_at']),
+            models.Index(fields=['status', 'lease_expires_at']),
         ]
 
     def __str__(self):

@@ -450,6 +450,27 @@ class LocalAIModel(models.Model):
     )
     context_window = models.IntegerField(default=4096, help_text="Max tokens")
 
+    class RunnerKind(models.TextChoices):
+        LLM = 'llm', 'Text / Multimodal LLM'
+        IMAGE_GEN = 'image_gen', 'Image Generator'
+        MESH_3D = 'mesh_3d', '3D Mesh Generator'
+
+    runner_kind = models.CharField(
+        max_length=24,
+        choices=RunnerKind.choices,
+        default=RunnerKind.LLM,
+        db_index=True,
+        help_text="Execution runner kind used to load and invoke this model (WS54).",
+    )
+    min_vram_mb = models.PositiveIntegerField(
+        default=0,
+        help_text="Minimum GPU VRAM in MB required to host this model (0 if CPU-capable).",
+    )
+    allow_cpu_fallback = models.BooleanField(
+        default=False,
+        help_text="Whether CPU-only nodes may run tasks targeting this model when no capable GPU node is online.",
+    )
+
     @property
     def is_multimodal(self) -> bool:
         """Dynamically introspects whether this model architecture supports visual/multimodal inputs."""

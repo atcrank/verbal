@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Forced-command SSH dispatcher for least-privilege WS54 LAN trials.
+# Install at /usr/local/bin/reason-trial-ctl (chmod 0755) and bind in ~reason/.ssh/authorized_keys:
+#   restrict,from="192.168.x.0/24",command="/usr/local/bin/reason-trial-ctl" ssh-ed25519 ...
+set -euo pipefail
+
+REPO_DIR="${REASON_TRIAL_REPO_DIR:-/srv/reason}"
+PYTHON_BIN="${REASON_TRIAL_PYTHON:-/srv/reason/venv/bin/python}"
+ALLOWED_BRANCH="feat/distributed-hosting-and-batching"
+
+# Parse SSH_ORIGINAL_COMMAND safely into argv
+if [[ -z "${SSH_ORIGINAL_COMMAND:-}" ]]; then
+    echo "Usage: ssh <host> <status|logs|restart|sync|manage> [args...]" >&2
+    exit 2
+fi
+
+read -r -a ARGS <<< "${SSH_ORIGINAL_COMMAND}"
+CMD="${ARGS[0]:-}"
+
+validate_service() {
+    case "$1" in
+        reason-web|reason-worker|reason-scheduler|reason-inference|reason-docker)
+            return 0
+            ;;
+        *)
+            echo "Rejected service name: $1" >&2
+            exit 1
+            ;;
+    esac
+}
+
+case "${CMD}" in
+    status)
+        echo "=== HOST ==="
+        hostname
+        echo "=== SERVICES ==="
+        systemctl is-active reason-web reason-worker reason-scheduler reason-inference || true
+        echo "=== MEMORY ==="
+        free -m
+        echo "=== DISK ==="
+        df -h "${REPO_DIR}" || df -h /
+        echo "=== GPU ==="
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv,noheader
+        else
+            echo "No NVIDIA GPU detected"
+        fi
+        ;;
+
+    logs)
+        SERVICE="${ARGS[1]:-reason-worker}"
+        LINES="${ARGS[2]:-100}"
+        validate_service "${SERVICE}"
+        if ! [[ "${LINES}" =~ ^[0-9]+$ ]] || (( LINES < 1 || LINES > 500 )); then
+            echo "Lines must be an integer between 1 and 500" >&2
+            exit 1
+        fi
+        journalctl -u "${SERVICE}.service" -n "${LINES}" --no-pager
+        ;;
+
+    start|stop|restart)
+        SERVICE="${ARGS[1]:-}"
+        validate_service "${SERVICE}"
+        sudo /usr/bin/systemctl "${CMD}" "${SERVICE}.service"
+        systemctl is-active "${SERVICE}.service" || true
+        ;;
+
+    sync)
+        cd "${REPO_DIR}"
+        git fetch origin "${ALLOWED_BRANCH}"
+        git checkout "${ALLOWED_BRANCH}"
+        git pull --ff-only origin "${ALLOWED_BRANCH}"
+        git rev-parse --short HEAD
+        ;;
+
+    manage)
+        SUBCMD="${ARGS[1]:-}"
+        cd "${REPO_DIR}"
+        case "${SUBCMD}" in
+            check)
+                "${PYTHON_BIN}" manage.py check
+                ;;
+            worker-burst)
+                "${PYTHON_BIN}" manage.py runtaskworker --burst --max-tasks 10
+                ;;
+            scheduler-once)
+                "${PYTHON_BIN}" manage.py runtaskscheduler --once
+                ;;
+            *)
+                echo "Rejected manage subcommand: ${SUBCMD}" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+
+    *)
+        echo "Rejected command: ${CMD}" >&2
+        exit 1
+        ;;
+esac

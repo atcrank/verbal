@@ -10,7 +10,13 @@ from django.utils import timezone
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
-from .models import TaskRecord, TaskRecordStatus, ScheduledTask
+from .models import (
+    ComputeNode,
+    ComputeNodeStatus,
+    ScheduledTask,
+    TaskRecord,
+    TaskRecordStatus,
+)
 
 
 class HasErrorFilter(admin.SimpleListFilter):
@@ -77,6 +83,9 @@ class TaskRecordAdmin(admin.ModelAdmin):
     list_display = (
         'short_task_name_display',
         'status_badge',
+        'urgency',
+        'target_model',
+        'assigned_node',
         'queue_name',
         'priority',
         'duration_display',
@@ -87,6 +96,10 @@ class TaskRecordAdmin(admin.ModelAdmin):
     ordering = ('-enqueued_at',)
     list_filter = (
         'status',
+        'urgency',
+        'preempt_batch',
+        'assigned_node',
+        'target_model',
         'queue_name',
         AppTaskFilter,
         HasTokensFilter,
@@ -491,3 +504,66 @@ class ScheduledTaskAdmin(admin.ModelAdmin):
     def deactivate_tasks_action(self, request, queryset):
         count = queryset.update(is_active=False)
         self.message_user(request, f"Disabled {count} scheduled task(s).", level=messages.SUCCESS)
+
+
+@admin.register(ComputeNode)
+class ComputeNodeAdmin(admin.ModelAdmin):
+    list_display = (
+        'node_id',
+        'role_badge',
+        'status_badge',
+        'hardware_summary_display',
+        'active_model',
+        'desired_model',
+        'peer_admin_link',
+        'last_heartbeat',
+    )
+    list_filter = ('status', 'is_principal', 'cuda_available', 'has_mini_model')
+    search_fields = ('node_id', 'hostname', 'gpu_name')
+    filter_horizontal = ('cached_models',)
+    actions = ['mark_draining_action', 'mark_online_action']
+
+    def role_badge(self, obj: ComputeNode):
+        if obj.is_principal:
+            return mark_safe('<span style="font-weight: 700; color: #4338ca;">Principal</span>')
+        return mark_safe('<span style="color: #4b5563;">Peer</span>')
+    role_badge.short_description = "Role"
+
+    def status_badge(self, obj: ComputeNode):
+        colors = {
+            ComputeNodeStatus.ONLINE: "#16a34a",
+            ComputeNodeStatus.DRAINING: "#d97706",
+            ComputeNodeStatus.OFFLINE: "#dc2626",
+        }
+        color = colors.get(obj.status, "#6b7280")
+        return format_html(
+            '<span style="color: {}; font-weight: 700;">{}</span>',
+            color,
+            obj.status,
+        )
+    status_badge.short_description = "Status"
+
+    def hardware_summary_display(self, obj: ComputeNode):
+        return obj.hardware_summary
+    hardware_summary_display.short_description = "Hardware"
+
+    def peer_admin_link(self, obj: ComputeNode):
+        if not obj.web_base_url:
+            return "-"
+        admin_url = f"{obj.web_base_url.rstrip('/')}/admin/"
+        return format_html(
+            '<a href="{}" target="_blank" rel="noopener noreferrer">Open Peer Admin ↗</a>',
+            admin_url,
+        )
+    peer_admin_link.short_description = "Peer Admin"
+
+    @admin.action(description="🛑 Drain selected nodes (finish current task, claim no new work)")
+    def mark_draining_action(self, request, queryset):
+        count = queryset.update(status=ComputeNodeStatus.DRAINING)
+        self.message_user(request, f"Marked {count} node(s) as DRAINING.", level=messages.WARNING)
+
+    @admin.action(description="✅ Mark selected nodes ONLINE")
+    def mark_online_action(self, request, queryset):
+        count = queryset.update(status=ComputeNodeStatus.ONLINE)
+        self.message_user(request, f"Marked {count} node(s) as ONLINE.", level=messages.SUCCESS)
+

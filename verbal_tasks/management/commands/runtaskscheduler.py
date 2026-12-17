@@ -5,6 +5,7 @@ import logging
 from django.core.management.base import BaseCommand
 from django.db import transaction, close_old_connections, OperationalError, InterfaceError
 from django.utils import timezone
+from verbal_tasks.cluster import sweep_stale_nodes_and_leases
 from verbal_tasks.models import ScheduledTask
 
 logger = logging.getLogger("verbal_tasks.scheduler")
@@ -44,6 +45,12 @@ class Command(BaseCommand):
 
         while not self.should_stop:
             try:
+                sweep = sweep_stale_nodes_and_leases()
+                if sweep["nodes_marked_offline"] or sweep["tasks_requeued"] or sweep["tasks_failed"]:
+                    self.stdout.write(self.style.WARNING(
+                        f"🩺 Lease sweep: {sweep['nodes_marked_offline']} node(s) offline, "
+                        f"{sweep['tasks_requeued']} task(s) requeued, {sweep['tasks_failed']} failed."
+                    ))
                 triggered_count = self._evaluate_and_trigger_schedules()
             except (OperationalError, InterfaceError) as db_err:
                 logger.warning(f"Database error in scheduler: {db_err}. Reconnecting in 5s...")

@@ -221,11 +221,13 @@ WSGI_APPLICATION = "verbal_config.wsgi.application"
 DATABASES = {
     "default": {
         "ENGINE": os.environ.get("DB_ENGINE", "django.db.backends.postgresql"),
-        "NAME": os.environ.get("DB_NAME", "verbal_db"),
+        # WS54 branch isolation: dedicated DB/port (merge-base 50f728a) so untracked .env
+        # settings for `main` (DB_NAME=verbal_db / DB_PORT=5433) never migrate main's database.
+        "NAME": os.environ.get("WS54_DB_NAME", "verbal_db_ws54_50f728a"),
         "USER": os.environ.get("DB_USER", "verbal_user"),
         "PASSWORD": os.environ.get("DB_PASSWORD", "verbal_password"),
         "HOST": os.environ.get("DB_HOST", "localhost"),
-        "PORT": os.environ.get("DB_PORT", "5433"),
+        "PORT": os.environ.get("WS54_DB_PORT", "5434"),
         "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "0")),
         "CONN_HEALTH_CHECKS": True,
         "OPTIONS": {

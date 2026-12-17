@@ -30,4 +30,4 @@ Conduct an interactive bidirectional "grill-me" architecture session to establis
 deployment, fabric, hardware, task_routing, verbal_tasks, architecture, discussion, grill_me
 
 ## Status
-pending
+superseded by [WS54: Distributed Multi-Node Hosting, Model-Affinity Batching & Artifact Federation](../ws54_distributed_hosting_and_model_batching.md)

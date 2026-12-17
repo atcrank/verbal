@@ -797,5 +797,242 @@ class PostgresEventsTests(TestCase):
         self.assertFalse(RuntimeFlag.objects.filter(key=key).exists())
 
 
+class WS54ClusterAndLeaseTests(TestCase):
+    """
+    Tier 1 local simulation tests for WS54 Phase 1:
+    ComputeNode registry, heartbeat/lease recovery, DRAINING semantics,
+    exact LocalAIModel affinity claiming, and heterogeneous home-LAN routing
+    (rtx5000 16GB laptop + antec 32GB CPU box + j3455 low-power node).
+    """
+
+    def setUp(self):
+        from llm_api.models import LocalAIModel
+        from verbal_tasks.models import ComputeNode
+
+        TaskRecord.objects.all().delete()
+        ComputeNode.objects.all().delete()
+
+        self.coding_model = LocalAIModel.objects.create(
+            name="Gemma 4 12B Coding",
+            hf_model_id="test/gemma-4-12b",
+            runner_kind=LocalAIModel.RunnerKind.LLM,
+            min_vram_mb=12000,
+            allow_cpu_fallback=False,
+        )
+        self.image_model = LocalAIModel.objects.create(
+            name="Flux Local ImageGen",
+            hf_model_id="test/flux-local",
+            runner_kind=LocalAIModel.RunnerKind.IMAGE_GEN,
+            min_vram_mb=12000,
+            allow_cpu_fallback=False,
+        )
+        self.reviewer_model = LocalAIModel.objects.create(
+            name="Gemma 4 4B Reviewer",
+            hf_model_id="test/gemma-4-4b",
+            runner_kind=LocalAIModel.RunnerKind.LLM,
+            min_vram_mb=4000,
+            allow_cpu_fallback=True,
+        )
+
+    def _mock_hw(self, *, cuda: bool, gpu_name: str = "", vram_mb: float = 0.0, cores: int = 4, ram_mb: float = 8192.0):
+        from llm_api.hardware import GPUDeviceInfo, HardwareProfile, HostCPUInfo
+
+        gpu = None
+        if cuda:
+            gpu = GPUDeviceInfo(
+                index=0,
+                name=gpu_name or "Quadro RTX 5000",
+                total_vram_mb=vram_mb,
+                free_vram_mb=vram_mb * 0.85,
+                used_vram_mb=vram_mb * 0.15,
+                compute_capability=(7, 5),
+                supports_bf16=False,
+                supports_fp16=True,
+                supports_flash_attention=False,
+            )
+        cpu = HostCPUInfo(
+            physical_cores=cores,
+            total_threads=cores * 2,
+            total_ram_mb=ram_mb,
+            available_ram_mb=ram_mb * 0.8,
+        )
+        return HardwareProfile(
+            cuda_available=cuda,
+            devices=[gpu] if gpu else [],
+            primary_device=gpu,
+            host_cpu=cpu,
+        )
+
+    def test_single_install_auto_registers_principal_and_peers_default_false(self):
+        from verbal_tasks.cluster import register_or_heartbeat_node
+        from verbal_tasks.models import ComputeNodeStatus
+
+        first = register_or_heartbeat_node(
+            "j3455",
+            hardware_profile=self._mock_hw(cuda=False, cores=4, ram_mb=8192.0),
+            web_base_url="https://j3455.local",
+        )
+        self.assertTrue(first.is_principal)
+        self.assertEqual(first.status, ComputeNodeStatus.ONLINE)
+
+        second = register_or_heartbeat_node(
+            "antec",
+            hardware_profile=self._mock_hw(cuda=False, cores=16, ram_mb=32768.0),
+            web_base_url="https://antec.local",
+        )
+        self.assertFalse(second.is_principal)
+        self.assertEqual(second.cpu_cores, 16)
+
+    def test_heartbeat_preserves_draining_and_revives_offline(self):
+        from verbal_tasks.cluster import claim_next_task_for_node, enqueue_targeted_task, register_or_heartbeat_node
+        from verbal_tasks.models import ComputeNodeStatus
+
+        node = register_or_heartbeat_node("rtx5000", status=ComputeNodeStatus.DRAINING)
+        refreshed = register_or_heartbeat_node("rtx5000")
+        self.assertEqual(refreshed.status, ComputeNodeStatus.DRAINING)
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            enqueue_targeted_task(sample_task_add, 1, 2)
+
+        # DRAINING node must not claim new work
+        self.assertIsNone(claim_next_task_for_node(["default"], "worker-drain", node=refreshed))
+
+        # OFFLINE node revives to ONLINE on fresh heartbeat
+        node.status = ComputeNodeStatus.OFFLINE
+        node.save(update_fields=["status"])
+        revived = register_or_heartbeat_node("rtx5000")
+        self.assertEqual(revived.status, ComputeNodeStatus.ONLINE)
+
+    def test_lease_renewal_and_stale_recovery_requeue_and_fail(self):
+        from datetime import timedelta
+        from verbal_tasks.cluster import (
+            claim_next_task_for_node,
+            enqueue_targeted_task,
+            register_or_heartbeat_node,
+            renew_task_lease,
+            sweep_stale_nodes_and_leases,
+        )
+        from verbal_tasks.models import ComputeNodeStatus
+
+        now = timezone.now()
+        laptop = register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._mock_hw(cuda=True, vram_mb=16384.0, cores=6, ram_mb=32768.0),
+            now=now,
+        )
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            rec = enqueue_targeted_task(sample_task_add, 2, 3, max_attempts=2)
+
+        claimed_id = claim_next_task_for_node(["default"], "w-laptop", node=laptop, lease_seconds=30, now=now)
+        self.assertEqual(claimed_id, rec.id)
+        rec.refresh_from_db()
+        self.assertEqual(rec.assigned_node_id, "rtx5000")
+        self.assertEqual(rec.attempts, 1)
+
+        # Lease renewal succeeds for owning node and fails for another node
+        self.assertTrue(renew_task_lease(rec.id, "rtx5000", lease_seconds=60, now=now + timedelta(seconds=10)))
+        self.assertFalse(renew_task_lease(rec.id, "antec", lease_seconds=60, now=now + timedelta(seconds=10)))
+
+        # Simulate laptop closing its lid: 90s later both heartbeat and lease are expired
+        summary = sweep_stale_nodes_and_leases(node_timeout_seconds=45, now=now + timedelta(seconds=90))
+        self.assertEqual(summary["nodes_marked_offline"], 1)
+        self.assertEqual(summary["tasks_requeued"], 1)
+        self.assertEqual(summary["tasks_failed"], 0)
+
+        laptop.refresh_from_db()
+        rec.refresh_from_db()
+        self.assertEqual(laptop.status, ComputeNodeStatus.OFFLINE)
+        self.assertEqual(rec.status, TaskRecordStatus.READY)
+        self.assertIsNone(rec.assigned_node)
+
+        # Claim attempt 2 (max_attempts=2) and expire again -> transitions to FAILED
+        laptop = register_or_heartbeat_node("rtx5000", now=now + timedelta(seconds=100))
+        claimed_2 = claim_next_task_for_node(
+            ["default"], "w-laptop", node=laptop, lease_seconds=20, now=now + timedelta(seconds=100)
+        )
+        self.assertEqual(claimed_2, rec.id)
+
+        summary_2 = sweep_stale_nodes_and_leases(node_timeout_seconds=45, now=now + timedelta(seconds=150))
+        self.assertEqual(summary_2["tasks_failed"], 1)
+        rec.refresh_from_db()
+        self.assertEqual(rec.status, TaskRecordStatus.FAILED)
+        self.assertIn("lease expired", rec.error_traceback.lower())
+
+    def test_exact_model_affinity_and_heterogeneous_capability_routing(self):
+        from verbal_tasks.cluster import (
+            claim_next_task_for_node,
+            enqueue_targeted_task,
+            register_or_heartbeat_node,
+        )
+        from verbal_tasks.models import TaskUrgency
+
+        rtx5000 = register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._mock_hw(cuda=True, gpu_name="Quadro RTX 5000", vram_mb=16384.0, cores=6, ram_mb=32768.0),
+            active_model=self.coding_model,
+            set_active_model=True,
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk],
+            capabilities=["sandbox"],
+        )
+        antec = register_or_heartbeat_node(
+            "antec",
+            hardware_profile=self._mock_hw(cuda=False, cores=16, ram_mb=32768.0),
+            cached_model_ids=[self.reviewer_model.pk],
+            capabilities=["grobid", "sandbox"],
+        )
+        j3455 = register_or_heartbeat_node(
+            "j3455",
+            hardware_profile=self._mock_hw(cuda=False, cores=4, ram_mb=8192.0),
+            cached_model_ids=[],
+            capabilities=[],
+        )
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            t_unpinned = enqueue_targeted_task(sample_task_add, 1, 1)
+            t_image = enqueue_targeted_task(sample_task_add, 2, 2, target_model=self.image_model)
+            t_coding = enqueue_targeted_task(sample_task_add, 3, 3, target_model=self.coding_model)
+            t_reviewer = enqueue_targeted_task(sample_task_add, 4, 4, target_model=self.reviewer_model)
+            t_grobid = enqueue_targeted_task(sample_task_add, 5, 5, required_capabilities=["grobid"])
+            t_interactive = enqueue_targeted_task(
+                sample_task_add,
+                6,
+                6,
+                target_model=self.coding_model,
+                urgency=TaskUrgency.INTERACTIVE,
+                preempt_batch=True,
+            )
+
+        # 1. rtx5000 (active=coding_model) claims INTERACTIVE coding task first, then BATCH coding task
+        self.assertEqual(claim_next_task_for_node(["default"], "w-rtx", node=rtx5000), t_interactive.id)
+        self.assertEqual(claim_next_task_for_node(["default"], "w-rtx", node=rtx5000), t_coding.id)
+        # Next, rtx5000 skips t_image (different model) and t_grobid (missing capability) and claims t_unpinned
+        self.assertEqual(claim_next_task_for_node(["default"], "w-rtx", node=rtx5000), t_unpinned.id)
+        # With only t_image, t_reviewer, t_grobid left, rtx5000 claims none (active_model is coding_model)
+        self.assertIsNone(claim_next_task_for_node(["default"], "w-rtx", node=rtx5000))
+
+        # 2. j3455 (no cached models, no grobid) cannot claim t_image, t_reviewer, or t_grobid
+        self.assertIsNone(claim_next_task_for_node(["default"], "w-j3455", node=j3455))
+
+        # 3. antec (CPU fallback + cached reviewer_model + grobid) claims t_reviewer and t_grobid, skips t_image
+        claimed_antec = {
+            claim_next_task_for_node(["default"], "w-antec", node=antec),
+            claim_next_task_for_node(["default"], "w-antec", node=antec),
+        }
+        self.assertEqual(claimed_antec, {t_reviewer.id, t_grobid.id})
+        self.assertIsNone(claim_next_task_for_node(["default"], "w-antec", node=antec))
+
+        # t_image remains READY until a GPU node switches to image_model
+        t_image.refresh_from_db()
+        self.assertEqual(t_image.status, TaskRecordStatus.READY)
+
+
+
 
 
