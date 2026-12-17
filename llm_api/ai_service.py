@@ -364,7 +364,7 @@ class AIService:
 
         return "google/gemma-4-E2B-it", False
 
-    def load_models(self):
+    def load_models(self, target_local_model=None):
         from .diagnostics import check_hf_model_cached, load_hf_with_cache_first
 
         self.load_state = "loading"
@@ -378,7 +378,16 @@ class AIService:
         try:
             from .models import SystemConfiguration
             config = SystemConfiguration.get_solo()
-            if config:
+            if target_local_model is not None:
+                self.model_id = target_local_model.hf_model_id
+                self.loading_model_id = self.model_id
+                self.active_local_model_id = target_local_model.pk
+                logger.info(
+                    "📂 WS54 node-local load requested for LocalAIModel(id=%s): %s",
+                    target_local_model.pk,
+                    self.model_id,
+                )
+            elif config:
                 if config.active_mini_model:
                     logger.info(f"CPU Mini-Model configured: {config.active_mini_model.name} ({config.active_mini_model.gguf_filename})")
 
@@ -391,6 +400,7 @@ class AIService:
                 elif config.hosting_backend == 'pytorch' and config.active_local_model:
                     self.model_id = config.active_local_model.hf_model_id
                     self.loading_model_id = self.model_id
+                    self.active_local_model_id = config.active_local_model_id
                     logger.info(f'📂 System Config requests PyTorch load for: {self.model_id}')
         except Exception as e:
             self.load_state = "error"
@@ -469,9 +479,10 @@ class AIService:
 
         quant_mode = "nf4"
         compute_dtype_pref = "auto"
-        if config and config.active_local_model:
-            quant_mode = getattr(config.active_local_model, 'quantization_mode', 'nf4') or 'nf4'
-            compute_dtype_pref = getattr(config.active_local_model, 'compute_dtype', 'auto') or 'auto'
+        effective_local_model = target_local_model or (config.active_local_model if config else None)
+        if effective_local_model:
+            quant_mode = getattr(effective_local_model, 'quantization_mode', 'nf4') or 'nf4'
+            compute_dtype_pref = getattr(effective_local_model, 'compute_dtype', 'auto') or 'auto'
 
         # Determine compute dtype
         compute_dtype = torch.float16

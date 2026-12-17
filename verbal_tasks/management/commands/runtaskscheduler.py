@@ -7,6 +7,7 @@ from django.db import transaction, close_old_connections, OperationalError, Inte
 from django.utils import timezone
 from verbal_tasks.cluster import sweep_stale_nodes_and_leases
 from verbal_tasks.models import ScheduledTask
+from verbal_tasks.planner import run_principal_planner_tick
 
 logger = logging.getLogger("verbal_tasks.scheduler")
 
@@ -51,6 +52,12 @@ class Command(BaseCommand):
                         f"🩺 Lease sweep: {sweep['nodes_marked_offline']} node(s) offline, "
                         f"{sweep['tasks_requeued']} task(s) requeued, {sweep['tasks_failed']} failed."
                     ))
+                plan = run_principal_planner_tick()
+                if plan and plan["switched"]:
+                    for nid, old_mid, new_mid in plan["switched"]:
+                        self.stdout.write(self.style.SUCCESS(
+                            f"🧭 Batch planner assigned node '{nid}': desired_model {old_mid} -> {new_mid}"
+                        ))
                 triggered_count = self._evaluate_and_trigger_schedules()
             except (OperationalError, InterfaceError) as db_err:
                 logger.warning(f"Database error in scheduler: {db_err}. Reconnecting in 5s...")

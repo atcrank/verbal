@@ -16,6 +16,7 @@ from verbal_tasks.cluster import (
     claim_next_task_for_node,
     detect_worker_hardware_profile,
     get_local_node_id,
+    reconcile_node_desired_model,
     register_or_heartbeat_node,
     renew_task_lease,
     sweep_stale_nodes_and_leases,
@@ -130,6 +131,14 @@ class Command(BaseCommand):
 
         try:
             while self.running:
+                if self._node is not None:
+                    try:
+                        reconcile_node_desired_model(self._node)
+                    except (OperationalError, InterfaceError) as db_err:
+                        logger.warning(f"Database error reconciling model on [{node_id}]: {db_err}")
+                        if not connection.in_atomic_block:
+                            close_old_connections()
+
                 try:
                     record_id = self._claim_next_task(queues, worker_id, lease_seconds=lease_seconds)
                 except (OperationalError, InterfaceError) as db_err:

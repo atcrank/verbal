@@ -471,6 +471,88 @@ def internal_reload_model(request):
         logger.exception(f"Error reloading model: {e}")
         return JsonResponse({"status": "error", "message": str(e)}, status=500)
 
+
+@router.post("/internal/load-model/", auth=None)
+@csrf_exempt
+def internal_load_model(request):
+    """
+    WS54 Phase 2: Node-local model reconciliation endpoint.
+    Loads a specific LocalAIModel by ID (or unloads VRAM when model_id is None)
+    without mutating the global singleton SystemConfiguration.
+    """
+    try:
+        import json
+        import threading
+        from django.conf import settings
+        from .apps import LazyServiceRegistry
+        from .models import LocalAIModel
+
+        payload = json.loads(request.body.decode("utf-8") or "{}") if request.body else {}
+        model_id = payload.get("model_id")
+        sync_mode = bool(payload.get("sync", False))
+
+        if isinstance(service_registry, LazyServiceRegistry):
+            ai = service_registry.peek_ai_service()
+            if ai is None:
+                from .ai_service import AIService
+                ai = AIService()
+                service_registry._ai_service = ai
+        else:
+            ai = service_registry.ai_service
+
+        raw_ai_role = getattr(ai, "role", None)
+        effective_role = (
+            raw_ai_role
+            if isinstance(raw_ai_role, str) and raw_ai_role
+            else getattr(settings, "VERBAL_ROLE", "unknown")
+        )
+        if effective_role in ("web", "worker", "scheduler"):
+            err_msg = (
+                f"Inference endpoint misconfigured with VERBAL_ROLE='{effective_role}' "
+                "(expected 'inference'); heavy PyTorch VRAM loading is disabled in proxy roles."
+            )
+            ai.load_state = "error"
+            ai.load_error = err_msg
+            logger.error("❌ %s", err_msg)
+            return JsonResponse({"status": "error", "role": effective_role, "message": err_msg}, status=503)
+
+        if model_id is None:
+            ai.unload_models()
+            ai.active_local_model_id = None
+            return JsonResponse({"status": "unloaded", "model_id": None})
+
+        target_model = LocalAIModel.objects.filter(pk=model_id).first()
+        if target_model is None:
+            return JsonResponse({"status": "error", "message": f"LocalAIModel(id={model_id}) not found"}, status=404)
+
+        if (
+            getattr(ai, "active_local_model_id", None) == target_model.pk
+            and getattr(ai, "load_state", None) == "ready"
+        ):
+            return JsonResponse({"status": "already_loaded", "model_id": target_model.pk})
+
+        ai.load_state = "loading"
+        ai.load_error = None
+
+        def _do_load():
+            ai.unload_models()
+            ai.load_models(target_local_model=target_model)
+
+        if sync_mode:
+            _do_load()
+            if getattr(ai, "load_state", None) == "error":
+                return JsonResponse(
+                    {"status": "error", "model_id": target_model.pk, "message": ai.load_error or "Load failed"},
+                    status=500,
+                )
+            return JsonResponse({"status": "loaded", "model_id": target_model.pk})
+
+        threading.Thread(target=_do_load, daemon=True).start()
+        return JsonResponse({"status": "ok", "model_id": target_model.pk, "message": "Model load initiated"})
+    except Exception as e:
+        logger.exception(f"Error in internal_load_model: {e}")
+        return JsonResponse({"status": "error", "message": str(e)}, status=500)
+
 @router.get("/hardware/", auth=None)
 @csrf_exempt
 def get_hardware_diagnostics(request):

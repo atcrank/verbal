@@ -474,3 +474,64 @@ def claim_next_task_for_node(
             ]
         )
         return chosen.id
+
+
+def reconcile_node_desired_model(
+    node: ComputeNode,
+    *,
+    inference_url: str | None = None,
+    http_post: Any | None = None,
+    timeout_seconds: int = 120,
+    now: datetime | None = None,
+) -> bool:
+    """
+    Reconciles a ComputeNode's local inference daemon when `desired_model` differs
+    from `active_model` (WS54 Phase 2).
+
+    Enforces Invariant 7 (offline-first): refuses to load models not present in
+    `node.cached_models`. Updates `active_model` and `model_loaded_at` only after
+    the local inference daemon confirms the load succeeded.
+    """
+    node.refresh_from_db()
+    if node.desired_model_id is None or node.desired_model_id == node.active_model_id:
+        return True
+
+    if not node.cached_models.filter(pk=node.desired_model_id).exists():
+        logger.warning(
+            "Node '%s' skipping load of desired_model=%s: not present in local cached_models.",
+            node.node_id,
+            node.desired_model_id,
+        )
+        return False
+
+    base_url = (inference_url or getattr(settings, "INFERENCE_URL", "http://127.0.0.1:8001/api/llm")).rstrip("/")
+    load_url = f"{base_url}/internal/load-model/"
+
+    if http_post is None:
+        import requests
+        http_post = requests.post
+
+    try:
+        resp = http_post(
+            load_url,
+            json={"model_id": node.desired_model_id, "sync": True},
+            timeout=timeout_seconds,
+        )
+        resp.raise_for_status()
+    except Exception as exc:
+        logger.error(
+            "Node '%s' failed to load desired_model=%s via %s: %s",
+            node.node_id,
+            node.desired_model_id,
+            load_url,
+            exc,
+        )
+        return False
+
+    ts = now or timezone.now()
+    node.active_model_id = node.desired_model_id
+    node.model_loaded_at = ts
+    node.save(update_fields=["active_model", "model_loaded_at"])
+    logger.info("Node '%s' reconciled active_model=%s", node.node_id, node.active_model_id)
+    return True
+

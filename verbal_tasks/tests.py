@@ -1033,6 +1033,275 @@ class WS54ClusterAndLeaseTests(TestCase):
         self.assertEqual(t_image.status, TaskRecordStatus.READY)
 
 
+class WS54BatchPlannerAndReconciliationTests(TestCase):
+    """
+    Tier 1 simulation tests for WS54 Phase 2:
+    - 1-GPU (16 GB rtx5000) anti-thrash dwell guard, queue-drain switching,
+      starvation/batch-size switching, and interactive preemption.
+    - N-GPU (A40 fleet) automatic sticky specialization across multiple models.
+    - CPU fallback assignment when the GPU laptop is offline.
+    - Node-local model reconciliation via /internal/load-model/.
+    """
+
+    def setUp(self):
+        from llm_api.models import LocalAIModel
+        from verbal_tasks.models import ComputeNode
+
+        TaskRecord.objects.all().delete()
+        ComputeNode.objects.all().delete()
+
+        self.coding_model = LocalAIModel.objects.create(
+            name="Gemma 4 12B Coding",
+            hf_model_id="test/gemma-4-12b",
+            runner_kind=LocalAIModel.RunnerKind.LLM,
+            min_vram_mb=12000,
+            allow_cpu_fallback=False,
+        )
+        self.image_model = LocalAIModel.objects.create(
+            name="Flux Local ImageGen",
+            hf_model_id="test/flux-local",
+            runner_kind=LocalAIModel.RunnerKind.IMAGE_GEN,
+            min_vram_mb=12000,
+            allow_cpu_fallback=False,
+        )
+        self.mesh_model = LocalAIModel.objects.create(
+            name="Trellis 3D Mesh",
+            hf_model_id="test/trellis-3d",
+            runner_kind=LocalAIModel.RunnerKind.MESH_3D,
+            min_vram_mb=12000,
+            allow_cpu_fallback=False,
+        )
+        self.reviewer_model = LocalAIModel.objects.create(
+            name="Gemma 4 4B Reviewer",
+            hf_model_id="test/gemma-4-4b",
+            runner_kind=LocalAIModel.RunnerKind.LLM,
+            min_vram_mb=4000,
+            allow_cpu_fallback=True,
+        )
+
+    def _hw(self, *, cuda: bool, vram_mb: float = 0.0, cores: int = 8, ram_mb: float = 32768.0):
+        from llm_api.hardware import GPUDeviceInfo, HardwareProfile, HostCPUInfo
+
+        gpu = None
+        if cuda:
+            gpu = GPUDeviceInfo(
+                index=0,
+                name="NVIDIA A40" if vram_mb >= 40000 else "Quadro RTX 5000",
+                total_vram_mb=vram_mb,
+                free_vram_mb=vram_mb * 0.9,
+                used_vram_mb=vram_mb * 0.1,
+                compute_capability=(8, 6) if vram_mb >= 40000 else (7, 5),
+                supports_bf16=vram_mb >= 40000,
+                supports_fp16=True,
+                supports_flash_attention=vram_mb >= 40000,
+            )
+        return HardwareProfile(
+            cuda_available=cuda,
+            devices=[gpu] if gpu else [],
+            primary_device=gpu,
+            host_cpu=HostCPUInfo(cores, cores * 2, ram_mb, ram_mb * 0.8),
+        )
+
+    def test_single_gpu_anti_thrash_dwell_then_batch_switch_and_drain(self):
+        from datetime import timedelta
+        from verbal_tasks.cluster import enqueue_targeted_task, register_or_heartbeat_node
+        from verbal_tasks.planner import plan_model_assignments
+
+        t0 = timezone.now()
+        laptop = register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._hw(cuda=True, vram_mb=16384.0),
+            active_model=self.coding_model,
+            set_active_model=True,
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk],
+            now=t0,
+        )
+        laptop.desired_model = self.coding_model
+        laptop.model_loaded_at = t0
+        laptop.save(update_fields=["desired_model", "model_loaded_at"])
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            t_code = enqueue_targeted_task(sample_task_add, 1, 1, target_model=self.coding_model)
+            for i in range(3):
+                enqueue_targeted_task(sample_task_add, i, i, target_model=self.image_model)
+
+        # Within dwell window (30s < 180s), stay on coding_model (no thrash!)
+        res_dwell = plan_model_assignments(dwell_seconds=180, min_batch_size=3, now=t0 + timedelta(seconds=30))
+        laptop.refresh_from_db()
+        self.assertEqual(laptop.desired_model_id, self.coding_model.pk)
+        self.assertEqual(res_dwell["switched"], [])
+
+        # After dwell window (200s > 180s) with 3 image tasks queued -> switch desired_model to image_model
+        res_switch = plan_model_assignments(dwell_seconds=180, min_batch_size=3, now=t0 + timedelta(seconds=200))
+        laptop.refresh_from_db()
+        self.assertEqual(laptop.desired_model_id, self.image_model.pk)
+        self.assertEqual(len(res_switch["switched"]), 1)
+
+        # If coding_model queue drains immediately, even inside dwell window it switches to image_model
+        laptop.desired_model = self.coding_model
+        laptop.model_loaded_at = t0 + timedelta(seconds=10)
+        laptop.save(update_fields=["desired_model", "model_loaded_at"])
+        t_code.status = TaskRecordStatus.SUCCESSFUL
+        t_code.save(update_fields=["status"])
+
+        plan_model_assignments(dwell_seconds=180, min_batch_size=3, now=t0 + timedelta(seconds=20))
+        laptop.refresh_from_db()
+        self.assertEqual(laptop.desired_model_id, self.image_model.pk)
+
+    def test_single_gpu_interactive_preemption_overrides_dwell(self):
+        from datetime import timedelta
+        from verbal_tasks.cluster import enqueue_targeted_task, register_or_heartbeat_node
+        from verbal_tasks.models import TaskUrgency
+        from verbal_tasks.planner import plan_model_assignments
+
+        t0 = timezone.now()
+        laptop = register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._hw(cuda=True, vram_mb=16384.0),
+            active_model=self.image_model,
+            set_active_model=True,
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk],
+            now=t0,
+        )
+        laptop.desired_model = self.image_model
+        laptop.model_loaded_at = t0
+        laptop.save(update_fields=["desired_model", "model_loaded_at"])
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            enqueue_targeted_task(sample_task_add, 1, 1, target_model=self.image_model)
+            enqueue_targeted_task(
+                sample_task_add,
+                2,
+                2,
+                target_model=self.coding_model,
+                urgency=TaskUrgency.INTERACTIVE,
+                preempt_batch=True,
+            )
+
+        # Even 5s into dwell time, preempt_batch=True switches desired_model to coding_model
+        plan_model_assignments(dwell_seconds=180, now=t0 + timedelta(seconds=5))
+        laptop.refresh_from_db()
+        self.assertEqual(laptop.desired_model_id, self.coding_model.pk)
+
+    def test_multi_gpu_a40_fleet_specializes_across_models(self):
+        from verbal_tasks.cluster import enqueue_targeted_task, register_or_heartbeat_node
+        from verbal_tasks.planner import plan_model_assignments
+
+        t0 = timezone.now()
+        vm1 = register_or_heartbeat_node(
+            "a40-vm-1",
+            hardware_profile=self._hw(cuda=True, vram_mb=49152.0),
+            active_model=self.coding_model,
+            set_active_model=True,
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk, self.mesh_model.pk],
+            now=t0,
+        )
+        vm2 = register_or_heartbeat_node(
+            "a40-vm-2",
+            hardware_profile=self._hw(cuda=True, vram_mb=49152.0),
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk, self.mesh_model.pk],
+            now=t0,
+        )
+        vm3 = register_or_heartbeat_node(
+            "a40-vm-3",
+            hardware_profile=self._hw(cuda=True, vram_mb=49152.0),
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk, self.mesh_model.pk],
+            now=t0,
+        )
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            enqueue_targeted_task(sample_task_add, 1, 1, target_model=self.coding_model)
+            enqueue_targeted_task(sample_task_add, 2, 2, target_model=self.image_model)
+            enqueue_targeted_task(sample_task_add, 3, 3, target_model=self.mesh_model)
+
+        plan_model_assignments(now=t0)
+        vm1.refresh_from_db()
+        vm2.refresh_from_db()
+        vm3.refresh_from_db()
+
+        # vm1 stays sticky on coding_model; vm2 and vm3 specialize onto image_model and mesh_model
+        self.assertEqual(vm1.desired_model_id, self.coding_model.pk)
+        self.assertEqual(
+            {vm1.desired_model_id, vm2.desired_model_id, vm3.desired_model_id},
+            {self.coding_model.pk, self.image_model.pk, self.mesh_model.pk},
+        )
+
+    def test_cpu_fallback_when_gpu_laptop_offline_and_unservable_reporting(self):
+        from verbal_tasks.cluster import enqueue_targeted_task, register_or_heartbeat_node
+        from verbal_tasks.models import ComputeNodeStatus
+        from verbal_tasks.planner import plan_model_assignments
+
+        t0 = timezone.now()
+        register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._hw(cuda=True, vram_mb=16384.0),
+            status=ComputeNodeStatus.OFFLINE,
+            cached_model_ids=[self.coding_model.pk, self.reviewer_model.pk],
+            now=t0,
+        )
+        antec = register_or_heartbeat_node(
+            "antec",
+            hardware_profile=self._hw(cuda=False, cores=16, ram_mb=32768.0),
+            cached_model_ids=[self.reviewer_model.pk, self.coding_model.pk],
+            now=t0,
+        )
+
+        with override_settings(
+            TASKS={"default": {"BACKEND": "verbal_tasks.task_backend.DatabaseTaskBackend"}}
+        ):
+            enqueue_targeted_task(sample_task_add, 1, 1, target_model=self.coding_model)
+            enqueue_targeted_task(sample_task_add, 2, 2, target_model=self.reviewer_model)
+
+        result = plan_model_assignments(now=t0)
+        antec.refresh_from_db()
+        # antec gets reviewer_model (allow_cpu_fallback=True); coding_model is reported unservable
+        self.assertEqual(antec.desired_model_id, self.reviewer_model.pk)
+        self.assertIn(self.coding_model.pk, result["unservable_models"])
+
+    def test_reconcile_node_desired_model_calls_local_load_endpoint(self):
+        from verbal_tasks.cluster import reconcile_node_desired_model, register_or_heartbeat_node
+
+        laptop = register_or_heartbeat_node(
+            "rtx5000",
+            hardware_profile=self._hw(cuda=True, vram_mb=16384.0),
+            active_model=self.coding_model,
+            set_active_model=True,
+            cached_model_ids=[self.coding_model.pk, self.image_model.pk],
+        )
+        laptop.desired_model = self.image_model
+        laptop.save(update_fields=["desired_model"])
+
+        calls = []
+
+        def fake_post(url, json=None, timeout=None):
+            calls.append((url, json))
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        ok = reconcile_node_desired_model(
+            laptop,
+            inference_url="http://127.0.0.1:8001/api/llm",
+            http_post=fake_post,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "http://127.0.0.1:8001/api/llm/internal/load-model/")
+        self.assertEqual(calls[0][1]["model_id"], self.image_model.pk)
+
+        laptop.refresh_from_db()
+        self.assertEqual(laptop.active_model_id, self.image_model.pk)
+        self.assertIsNotNone(laptop.model_loaded_at)
+
+
+
 
 
 
