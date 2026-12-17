@@ -72,6 +72,14 @@ def _parse_dotenv(target_path):
         return parsed
 
 
+def _get_repo_root() -> Path:
+    file_path = globals().get("__file__")
+    if file_path:
+        return Path(file_path).resolve().parent.parent
+    cwd = Path.cwd().resolve()
+    return cwd.parent if cwd.name == "deploy" else cwd
+
+
 def load_deploy_env(deploy_env_file=None, base_env_file=None):
     """
     Discovers and imports configuration for deployment:
@@ -81,7 +89,7 @@ def load_deploy_env(deploy_env_file=None, base_env_file=None):
        (or .env.prod for backward compatibility).
     3. Preserves any variables already exported in the calling shell.
     """
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = _get_repo_root()
     cwd = Path.cwd()
     initial_keys = set(os.environ.keys())
 
@@ -1211,7 +1219,7 @@ def preflight_check(c, skip_apt=False, continue_on_error=False):
     env_exists = c.sudo(f"test -f {env_shared} || test -f {env_app}", warn=True, hide=True).ok
     if not env_exists:
         print(f"⚠️ [WARNING] Production environment file not found at '{env_shared}' or '{env_app}'!")
-        repo_root = Path(__file__).resolve().parent.parent
+        repo_root = _get_repo_root()
         if (repo_root / ".env").is_file():
             print("   💡 Tip: Run 'fab sync-env' to push your local .env to the server.")
         else:
@@ -1504,7 +1512,7 @@ def sync_env(c, local_env=None):
     application directory at APP_DIR (/srv/reason/app/) with locked-down 0640 permissions.
     """
     ensure_sudo(c)
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = _get_repo_root()
     candidate = local_env or (repo_root / ".env") or (repo_root / ".env.deploy") or LOADED_ENV_FILE
     env_path = Path(candidate)
     if not env_path.is_file():
@@ -1559,7 +1567,7 @@ def setup_nginx_and_ssl(
 
     # Determine SSL certificate sources
     if source_ssl_dir is None:
-        local_ssl = Path(__file__).resolve().parent / "ssl"
+        local_ssl = _get_repo_root() / "deploy" / "ssl"
         if local_ssl.exists() and (local_ssl / f"{target_domain}.crt").exists():
             source_ssl_dir = str(local_ssl)
         else:
@@ -2091,7 +2099,7 @@ def build_llamacpp(c, source_bundle=None, threads=None):
         raise Exit(f"Missing build prerequisites: {', '.join(missing_prereqs)}")
 
     # 3. Locate source bundle in local repository
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = _get_repo_root()
     candidate_dirs = [
         repo_root / "resources" / "sources",
         repo_root / "resource" / "sources",
@@ -2285,7 +2293,7 @@ def build_and_migrate(c, find_links=None, index_url=None, trusted_host=None, pyt
 
     # 3. If missing from server, upload verified wheel directly from local development environment
     if not has_valid_wheel:
-        local_wheel = Path(__file__).resolve().parent.parent / "resources" / "wheels" / spacy_wheel_name
+        local_wheel = _get_repo_root() / "resources" / "wheels" / spacy_wheel_name
         if local_wheel.is_file():
             print(f"🚀 Uploading local verified wheel ({local_wheel.name}) directly to server...")
             remote_tmp = f"/tmp/{spacy_wheel_name}"
@@ -2802,7 +2810,7 @@ def setup_all(
             preflight_check(c)
 
     def _sync_env_if_needed():
-        repo_root = Path(__file__).resolve().parent.parent
+        repo_root = _get_repo_root()
         has_local_env = (
             (repo_root / ".env").is_file()
             or (repo_root / ".env.deploy").is_file()
