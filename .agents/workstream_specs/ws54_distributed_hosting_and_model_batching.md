@@ -262,3 +262,52 @@ When the trial machines are switched on, you can grant least-privilege autonomou
    ```
    Revocation is instant: delete that single line from `~reason/.ssh/authorized_keys`.
 
+---
+
+## 11. Implementation Log & Restart Resume Checklist (2026-12-17)
+
+### 11.1 Completed Commits on `feat/distributed-hosting-and-batching` (branched from `main` @ `50f728a`)
+- `046e6e6` — **Phase 1 + Isolated Branch DB:** `ComputeNode`, `TaskRecord` lease/model-targeting fields, `LocalAIModel` runner/VRAM/CPU-fallback fields, zero-VRAM `cluster.py`, worker heartbeat/lease renewal, scheduler lease sweep, `ComputeNodeAdmin`, `deploy/reason-trial-ctl`, and `docker-compose.yml` `profiles: ["ws54"]` (`db-ws54` on port `5434`, DB `verbal_db_ws54_50f728a`).
+- `cd99493` — **Phase 2:** Principal Batch Planner (`verbal_tasks/planner.py`, `pg_try_advisory_xact_lock`), `POST /api/llm/internal/load-model/`, `AIService.load_models(target_local_model=...)`, and `reconcile_node_desired_model` in `runtaskworker`.
+- `c9a2350` — **Phase 3:** `WorkspaceArtifact` model + `llm_api/migrations/0029_workspaceartifact.py`, `llm_api/artifacts.py` (path-traversal guard, HMAC-SHA256 inter-node auth, PostgreSQL text mirroring, best-effort binary mirroring, 4-tier offline-aware resolution), 4 HTTP endpoints in `llm_api/api.py`, and `WorkspaceArtifactAdmin`.
+- `5a36b1a` — **Phase 4:** `verbal_tasks/concierge.py` (fast GPU contention check + CPU `MiniModel` concierge), `templates/demo_ui/concierge_banner.html`, and `POST /demo/concierge/<log_id>/choose/` (`quick_answer` / `preempt` / `queue_later`).
+- `ca43f0c` — **Phase 5:** Optional `DB_SSLMODE`/`DB_SSLROOTCERT` + `REASON_CLUSTER_SECRET` in `settings.py`, `deploy/cluster_deploy.py` (`hostssl` `pg_hba`, DML-only `reason_worker` SQL, private CA/SAN cert commands, `.env.node.*` and peer-only `reason-docker.service`), and Fabric tasks `provision-cluster-db-tls` & `render-peer-node-profile`.
+
+### 11.2 Verification Snapshot
+- **Local `db-ws54` (`127.0.0.1:5434`):** **157/157** passed (`deploy` + `verbal_tasks` + `WS54WorkspaceArtifactTests` + `WS54ConciergePreemptionTests`, `OK` in 9.61s); plus **21/21** targeted `llm_api` inference/VRAM/role tests (`OK` in 7.73s).
+- **Live LAN against `j3455` (`192.168.1.115:5434`, `SCRAM-SHA-256`):** **42/42** passed (`WS54WorkspaceArtifactTests` + `verbal_tasks`, `OK` in 12.44s).
+
+### 11.3 Machine & Network State (After Restart)
+- **Dev machine (WSL2, `main` untouched):**
+  - Local branch DB container: `verbal_db_ws54` on `127.0.0.1:5434` (volume `reason_postgres_data_ws54_50f728a`, cloned from `verbal_db`: 27 blueprints, 2 models, 179 conversations).
+  - Pending migration on local dev DB (not yet applied): `llm_api.0029_workspaceartifact` (`../../py312/bin/python manage.py migrate`).
+  - Restricted SSH key: `~/.ssh/id_ed25519_reason_trial` with `~/.ssh/config` alias `reason-trial-j3455` (`User reason-trial`, `HostName 192.168.1.115`).
+- **`j3455` (`192.168.1.115`, CPU-only, 5.2 GB RAM free, 207 GB disk free):**
+  - Runs throwaway Docker container `verbal_db_ws54_trial` (`pgvector/pgvector:pg16`, `--restart unless-stopped`, port `0.0.0.0:5434`, volume `ws54_trial_pgdata`, `scram-sha-256`).
+  - Restricted SSH control active at `/usr/local/bin/reason-trial-ctl` (tested via `ssh reason-trial-j3455 status`).
+- **`antec` (`192.168.1.121`, Xeon E5-2697A / 32 GB RAM):** Ready to join as CPU-fallback peer node next.
+- **`rtx5000` laptop (Quadro RTX 5000 16 GB VRAM):** IP TBD; ready to join as 16 GB GPU batching & roaming-failover peer.
+
+### 11.4 Quick Start Commands Tomorrow (After Reboot)
+```bash
+# 1. Confirm branch and bring up local isolated WS54 DB if needed
+git status -sb
+docker compose --profile ws54 up -d --no-build --pull never db-ws54
+
+# 2. Apply pending Phase 3 migration to local verbal_db_ws54_50f728a (dev DB)
+../../py312/bin/python manage.py migrate
+
+# 3. Verify j3455 trial host & LAN Postgres (192.168.1.115:5434)
+ssh reason-trial-j3455 status
+nc -zv -w 3 192.168.1.115 5434
+
+# 4. Run full WS54 + deploy regression suite
+../../py312/bin/python manage.py test deploy verbal_tasks llm_api.tests.WS54WorkspaceArtifactTests demo_ui.tests.WS54ConciergePreemptionTests --noinput
+```
+
+### 11.5 Recommended Next Steps Tomorrow
+1. **Multi-Host Live Trial (`antec` @ `192.168.1.121` + dev box + `rtx5000`):** Connect `antec` to `192.168.1.115:5434`, test real cross-PC `ComputeNode` heartbeats, CPU fallback when GPU node disconnects, and live `WorkspaceArtifact` mirroring + offline badge in Admin.
+2. **TLS `hostssl` + `reason_worker` Live Trial:** Enable `provision-cluster-db-tls` on the Principal Postgres and verify `DB_SSLMODE=verify-full` + DML-only `reason_worker` enforcement from `antec`.
+3. **Wire `register_workspace_artifact` into Production Generators & Domain Packs:** Hook artifact registration into workspace file-writing tools and future `image_gen` / `mesh_3d` runners.
+
+
