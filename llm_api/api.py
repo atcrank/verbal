@@ -1093,3 +1093,148 @@ def check_download_model_status(request, task_id: str):
     if progress:
         return JsonResponse(progress)
     return JsonResponse({"status": "Unknown or Finished", "percentage": 100})
+
+
+# --- WS54 Phase 3: Federated Workspace Artifact Endpoints ---
+
+@router.get("/node/artifacts/{artifact_id}/", auth=None)
+@csrf_exempt
+def node_serve_artifact(request, artifact_id: str):
+    """HMAC-authenticated inter-node read endpoint serving a local conversation artifact."""
+    import os
+    from django.http import HttpResponse
+    from llm_api.artifacts import resolve_safe_artifact_path, verify_cluster_request
+    from llm_api.models import WorkspaceArtifact
+
+    if not verify_cluster_request("GET", request.path, request.META):
+        return JsonResponse({"status": "error", "detail": "Invalid or missing cluster HMAC signature."}, status=403)
+
+    artifact = WorkspaceArtifact.objects.select_related("conversation").filter(id=artifact_id).first()
+    if artifact is None:
+        return JsonResponse({"status": "error", "detail": "Artifact not found."}, status=404)
+
+    try:
+        abs_path = resolve_safe_artifact_path(artifact.conversation, artifact.relative_path)
+    except ValueError as exc:
+        return JsonResponse({"status": "error", "detail": str(exc)}, status=400)
+
+    if not os.path.isfile(abs_path):
+        return JsonResponse({"status": "error", "detail": "Artifact file not present on this node."}, status=404)
+
+    with open(abs_path, "rb") as f:
+        data = f.read()
+    resp = HttpResponse(data, content_type=artifact.media_type or "application/octet-stream")
+    resp["X-Artifact-Sha256"] = artifact.sha256
+    return resp
+
+
+@router.put("/node/artifacts/{artifact_id}/mirror/", auth=None)
+@csrf_exempt
+def node_mirror_artifact(request, artifact_id: str):
+    """HMAC-authenticated binary mirror receiver on the Principal node."""
+    import hashlib
+    import os
+    from llm_api.artifacts import resolve_safe_artifact_path, verify_cluster_request
+    from llm_api.models import WorkspaceArtifact
+
+    if not verify_cluster_request("PUT", request.path, request.META):
+        return JsonResponse({"status": "error", "detail": "Invalid or missing cluster HMAC signature."}, status=403)
+
+    artifact = WorkspaceArtifact.objects.select_related("conversation").filter(id=artifact_id).first()
+    if artifact is None:
+        return JsonResponse({"status": "error", "detail": "Artifact not found."}, status=404)
+
+    payload = request.body or b""
+    expected_sha = request.META.get("HTTP_X_ARTIFACT_SHA256") or artifact.sha256
+    actual_sha = hashlib.sha256(payload).hexdigest()
+    if expected_sha and actual_sha != expected_sha:
+        return JsonResponse(
+            {"status": "error", "detail": f"SHA256 mismatch: expected {expected_sha}, got {actual_sha}."},
+            status=400,
+        )
+
+    try:
+        abs_path = resolve_safe_artifact_path(artifact.conversation, artifact.relative_path)
+    except ValueError as exc:
+        return JsonResponse({"status": "error", "detail": str(exc)}, status=400)
+
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    with open(abs_path, "wb") as f:
+        f.write(payload)
+
+    artifact.mirrored_on_principal = True
+    artifact.size_bytes = len(payload)
+    artifact.sha256 = actual_sha
+    artifact.save(update_fields=["mirrored_on_principal", "size_bytes", "sha256"])
+    return JsonResponse({"status": "mirrored", "artifact_id": str(artifact.id), "size_bytes": len(payload)})
+
+
+@router.get("/artifacts/{artifact_id}/content/", auth=None)
+def serve_federated_artifact_content(request, artifact_id: str):
+    """
+    Unified multi-web artifact content endpoint (local -> Postgres text mirror ->
+    Principal mirror -> origin node proxy -> clean 503 offline status).
+    """
+    import os
+    from django.http import HttpResponse
+    from llm_api.artifacts import resolve_artifact_bytes
+    from llm_api.models import WorkspaceArtifact
+
+    artifact = (
+        WorkspaceArtifact.objects.select_related("conversation", "origin_node")
+        .filter(id=artifact_id)
+        .first()
+    )
+    if artifact is None:
+        return JsonResponse({"status": "error", "detail": "Artifact not found."}, status=404)
+
+    data, source, detail = resolve_artifact_bytes(artifact)
+    if data is None:
+        return JsonResponse(
+            {
+                "status": "offline",
+                "artifact_id": str(artifact.id),
+                "origin_node": artifact.origin_node_id,
+                "detail": detail,
+            },
+            status=503,
+        )
+
+    resp = HttpResponse(data, content_type=artifact.media_type or "application/octet-stream")
+    filename = os.path.basename(artifact.relative_path)
+    resp["Content-Disposition"] = f'inline; filename="{filename}"'
+    resp["X-Artifact-Source"] = source
+    return resp
+
+
+@router.get("/conversations/{conversation_id}/artifacts/", auth=None)
+def list_conversation_artifacts(request, conversation_id: str):
+    """Lists all federated WorkspaceArtifacts produced for a conversation across all nodes."""
+    from llm_api.artifacts import get_artifact_availability
+    from llm_api.models import WorkspaceArtifact
+
+    artifacts = (
+        WorkspaceArtifact.objects.select_related("origin_node")
+        .filter(conversation_id=conversation_id)
+        .order_by("-created_at")
+    )
+    items = []
+    for art in artifacts:
+        state, label = get_artifact_availability(art)
+        items.append({
+            "id": str(art.id),
+            "relative_path": art.relative_path,
+            "artifact_kind": art.artifact_kind,
+            "media_type": art.media_type,
+            "size_bytes": art.size_bytes,
+            "origin_node": art.origin_node_id,
+            "pack_slug": art.pack_slug,
+            "mirrored_on_principal": art.mirrored_on_principal,
+            "has_text_mirror": bool(art.text_content),
+            "availability_state": state,
+            "availability_label": label,
+            "content_url": f"/api/llm/artifacts/{art.id}/content/",
+            "created_at": art.created_at.isoformat(),
+        })
+    return JsonResponse({"conversation_id": str(conversation_id), "artifacts": items})
+

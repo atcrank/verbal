@@ -3158,4 +3158,234 @@ class TestWS53StreamingAndCancellation(TestCase):
         self.assertIsNone(get_runtime_flag(get_partial_generation_key(run_id)))
 
 
+class WS54WorkspaceArtifactTests(TestCase):
+    """
+    Tests for WS54 Phase 3: WorkspaceArtifact indexing, PostgreSQL text mirroring,
+    path-traversal protection, HMAC inter-node auth, best-effort binary mirroring,
+    offline degradation, and HTTP endpoints.
+    """
+
+    def setUp(self):
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from django.contrib.auth.models import User
+        from llm_api.models import Conversation, WorkspaceArtifact
+        from verbal_tasks.models import ComputeNode, ComputeNodeStatus
+
+        self._patch = patch
+        self._MagicMock = MagicMock
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.user = User.objects.create_user(username="ws54_artifact_tester", password="pw")
+        self.conv = Conversation.objects.create(user=self.user, title="Artifact Federation Test")
+        self.workspace_dir = os.path.join(self._tmp.name, str(self.conv.id))
+        os.makedirs(self.workspace_dir, exist_ok=True)
+
+        self.principal = ComputeNode.objects.create(
+            node_id="j3455",
+            hostname="j3455.local",
+            is_principal=True,
+            status=ComputeNodeStatus.ONLINE,
+            api_base_url="http://j3455.local:8000",
+        )
+        self.laptop = ComputeNode.objects.create(
+            node_id="rtx5000",
+            hostname="rtx5000.local",
+            is_principal=False,
+            status=ComputeNodeStatus.ONLINE,
+            api_base_url="http://rtx5000.local:8000",
+        )
+        WorkspaceArtifact.objects.all().delete()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_path_traversal_and_hmac_verification(self):
+        import time
+        from llm_api.artifacts import (
+            resolve_safe_artifact_path,
+            sign_cluster_request,
+            verify_cluster_request,
+        )
+
+        with self._patch.object(type(self.conv), "get_workspace_dir", return_value=self.workspace_dir):
+            with self.assertRaises(ValueError):
+                resolve_safe_artifact_path(self.conv, "../escape.txt")
+            with self.assertRaises(ValueError):
+                resolve_safe_artifact_path(self.conv, "/etc/passwd")
+            safe = resolve_safe_artifact_path(self.conv, "renders/shot_01.png")
+            self.assertTrue(safe.startswith(self.workspace_dir))
+
+        now = int(time.time())
+        headers = sign_cluster_request("GET", "/api/llm/node/artifacts/abc/", timestamp=now)
+        self.assertTrue(verify_cluster_request("GET", "/api/llm/node/artifacts/abc/", headers, now=now + 5))
+        # Tampered path fails
+        self.assertFalse(verify_cluster_request("GET", "/api/llm/node/artifacts/other/", headers, now=now + 5))
+        # Expired timestamp (> 300s) fails
+        self.assertFalse(verify_cluster_request("GET", "/api/llm/node/artifacts/abc/", headers, now=now + 600))
+
+    def test_text_artifact_mirrors_to_postgres_and_survives_offline_node(self):
+        from llm_api.artifacts import register_workspace_artifact, resolve_artifact_bytes
+        from verbal_tasks.models import ComputeNodeStatus
+
+        note_path = os.path.join(self.workspace_dir, "report.md")
+        with open(note_path, "w", encoding="utf-8") as f:
+            f.write("# Findings\nMirrored safely in Postgres.")
+
+        with self._patch.object(type(self.conv), "get_workspace_dir", return_value=self.workspace_dir):
+            art = register_workspace_artifact(
+                self.conv,
+                "report.md",
+                origin_node=self.laptop,
+                pack_slug="study_design",
+            )
+            self.assertEqual(art.artifact_kind, "TEXT")
+            self.assertIn("Mirrored safely in Postgres.", art.text_content)
+
+            # Remove local file and mark laptop offline -> still resolves from PostgreSQL text mirror!
+            os.remove(note_path)
+            self.laptop.status = ComputeNodeStatus.OFFLINE
+            self.laptop.save(update_fields=["status"])
+
+            data, source, status = resolve_artifact_bytes(art)
+            self.assertEqual(source, "db_text_mirror")
+            self.assertEqual(status, "ok")
+            self.assertIn(b"Mirrored safely in Postgres.", data)
+
+    def test_binary_artifact_mirror_proxy_and_offline_degradation(self):
+        from llm_api.artifacts import (
+            mirror_artifact_to_principal,
+            register_workspace_artifact,
+            resolve_artifact_bytes,
+        )
+        from verbal_tasks.models import ComputeNodeStatus
+
+        mesh_bytes = b"glTF\x02\x00\x00\x00fake-binary-mesh"
+        mesh_path = os.path.join(self.workspace_dir, "castle.glb")
+        with open(mesh_path, "wb") as f:
+            f.write(mesh_bytes)
+
+        with self._patch.object(type(self.conv), "get_workspace_dir", return_value=self.workspace_dir):
+            art = register_workspace_artifact(
+                self.conv,
+                "castle.glb",
+                origin_node=self.laptop,
+                pack_slug="creative_work",
+            )
+            self.assertEqual(art.artifact_kind, "MESH_3D")
+            self.assertEqual(art.text_content, "")
+            self.assertFalse(art.mirrored_on_principal)
+
+            # Best-effort mirror to principal succeeds with signed PUT
+            put_calls = []
+
+            def fake_put(url, data=None, headers=None, timeout=None):
+                put_calls.append((url, data, headers))
+                resp = self._MagicMock()
+                resp.raise_for_status = self._MagicMock()
+                return resp
+
+            self.assertTrue(mirror_artifact_to_principal(art, http_put=fake_put))
+            self.assertEqual(len(put_calls), 1)
+            self.assertIn("X-Reason-Signature", put_calls[0][2])
+            art.refresh_from_db()
+            self.assertTrue(art.mirrored_on_principal)
+
+            # Simulate viewing from another web node: remove local file, mark unmirrored & laptop offline -> offline
+            os.remove(mesh_path)
+            art.mirrored_on_principal = False
+            art.save(update_fields=["mirrored_on_principal"])
+            self.laptop.status = ComputeNodeStatus.OFFLINE
+            self.laptop.save(update_fields=["status"])
+
+            data, source, detail = resolve_artifact_bytes(art)
+            self.assertIsNone(data)
+            self.assertEqual(source, "offline")
+            self.assertIn("rtx5000", detail)
+
+            # Bring laptop back ONLINE -> live proxy fetch succeeds
+            self.laptop.status = ComputeNodeStatus.ONLINE
+            self.laptop.save(update_fields=["status"])
+
+            def fake_get(url, headers=None, timeout=None):
+                resp = self._MagicMock()
+                resp.content = mesh_bytes
+                resp.raise_for_status = self._MagicMock()
+                return resp
+
+            data_2, source_2, status_2 = resolve_artifact_bytes(art, http_get=fake_get)
+            self.assertEqual(source_2, "origin_proxy")
+            self.assertEqual(status_2, "ok")
+            self.assertEqual(data_2, mesh_bytes)
+
+    def test_artifact_http_endpoints_auth_mirror_and_session_listing(self):
+        import hashlib
+        from llm_api.artifacts import register_workspace_artifact, sign_cluster_request
+        from verbal_tasks.models import ComputeNodeStatus
+
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-png-content"
+        png_path = os.path.join(self.workspace_dir, "scene.png")
+        with open(png_path, "wb") as f:
+            f.write(png_bytes)
+
+        with self._patch.object(type(self.conv), "get_workspace_dir", return_value=self.workspace_dir):
+            art = register_workspace_artifact(
+                self.conv,
+                "scene.png",
+                origin_node=self.laptop,
+                pack_slug="creative_work",
+            )
+
+            node_url = f"/api/llm/node/artifacts/{art.id}/"
+            # Unsigned inter-node request is rejected (403)
+            resp_unauth = self.client.get(node_url)
+            self.assertEqual(resp_unauth.status_code, 403)
+
+            # Signed inter-node request returns the bytes
+            sig_headers = sign_cluster_request("GET", node_url)
+            resp_ok = self.client.get(
+                node_url,
+                HTTP_X_REASON_TIMESTAMP=sig_headers["X-Reason-Timestamp"],
+                HTTP_X_REASON_SIGNATURE=sig_headers["X-Reason-Signature"],
+            )
+            self.assertEqual(resp_ok.status_code, 200)
+            self.assertEqual(resp_ok.content, png_bytes)
+
+            # Mirror receiver writes bytes and marks mirrored_on_principal=True
+            os.remove(png_path)
+            mirror_url = f"/api/llm/node/artifacts/{art.id}/mirror/"
+            mirror_headers = sign_cluster_request("PUT", mirror_url)
+            resp_mirror = self.client.put(
+                mirror_url,
+                data=png_bytes,
+                content_type="image/png",
+                HTTP_X_REASON_TIMESTAMP=mirror_headers["X-Reason-Timestamp"],
+                HTTP_X_REASON_SIGNATURE=mirror_headers["X-Reason-Signature"],
+                HTTP_X_ARTIFACT_SHA256=hashlib.sha256(png_bytes).hexdigest(),
+            )
+            self.assertEqual(resp_mirror.status_code, 200)
+            art.refresh_from_db()
+            self.assertTrue(art.mirrored_on_principal)
+            self.assertTrue(os.path.isfile(png_path))
+
+            # Session listing returns all artifacts with availability
+            list_resp = self.client.get(f"/api/llm/conversations/{self.conv.id}/artifacts/")
+            self.assertEqual(list_resp.status_code, 200)
+            payload = list_resp.json()
+            self.assertEqual(len(payload["artifacts"]), 1)
+            self.assertEqual(payload["artifacts"][0]["relative_path"], "scene.png")
+
+            # Offline unmirrored content returns clean 503 JSON
+            os.remove(png_path)
+            art.mirrored_on_principal = False
+            art.save(update_fields=["mirrored_on_principal"])
+            self.laptop.status = ComputeNodeStatus.OFFLINE
+            self.laptop.save(update_fields=["status"])
+
+            off_resp = self.client.get(f"/api/llm/artifacts/{art.id}/content/")
+            self.assertEqual(off_resp.status_code, 503)
+            self.assertEqual(off_resp.json()["status"], "offline")
+
+
+
 

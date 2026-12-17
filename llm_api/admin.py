@@ -8,7 +8,7 @@ from django.db.models import Count
 from .models import (
     LocalAIModel, ExternalAIModel, UserActiveModel, UserAPIKey,
     SystemConfiguration, PromptResponseLog, Conversation, LoRAAdapter,
-    MiniModel, discover_gguf_files,
+    MiniModel, WorkspaceArtifact, discover_gguf_files,
 )
 
 @admin.action(description="Load this Model into Inference Server VRAM")
@@ -706,3 +706,61 @@ class LoRAAdapterAdmin(admin.ModelAdmin):
         if obj.is_stale:
             return mark_safe('<span style="color: orange; font-weight: bold;">⚠️ Stale (Source data updated)</span>')
         return mark_safe('<span style="color: green; font-weight: bold;">🟢 Up to date</span>')
+
+
+@admin.register(WorkspaceArtifact)
+class WorkspaceArtifactAdmin(admin.ModelAdmin):
+    list_display = (
+        'relative_path',
+        'artifact_kind',
+        'conversation',
+        'origin_node',
+        'availability_badge',
+        'size_display',
+        'pack_slug',
+        'preview_link',
+        'created_at',
+    )
+    list_filter = (
+        'artifact_kind',
+        'mirrored_on_principal',
+        'origin_node',
+        'pack_slug',
+        'created_at',
+    )
+    search_fields = ('relative_path', 'pack_slug', 'sha256', 'text_content', 'conversation__title')
+    readonly_fields = ('id', 'sha256', 'size_bytes', 'created_at', 'availability_badge', 'preview_link')
+
+    @admin.display(description='Availability')
+    def availability_badge(self, obj: WorkspaceArtifact):
+        from .artifacts import get_artifact_availability
+
+        state, label = get_artifact_availability(obj)
+        colors = {
+            "local": "#16a34a",
+            "db_text_mirror": "#2563eb",
+            "mirrored": "#0d9488",
+            "remote_online": "#4f46e5",
+            "offline": "#dc2626",
+        }
+        color = colors.get(state, "#6b7280")
+        return format_html('<span style="color: {}; font-weight: 700;">{}</span>', color, label)
+
+    @admin.display(description='Size')
+    def size_display(self, obj: WorkspaceArtifact):
+        size = obj.size_bytes or 0
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{size / 1024:.1f} KB"
+        return f"{size / (1024 * 1024):.2f} MB"
+
+    @admin.display(description='Content')
+    def preview_link(self, obj: WorkspaceArtifact):
+        from .artifacts import get_artifact_availability
+
+        state, _ = get_artifact_availability(obj)
+        if state == "offline":
+            return mark_safe('<span style="color: #9ca3af;">Offline</span>')
+        url = f"/api/llm/artifacts/{obj.id}/content/"
+        return format_html('<a href="{}" target="_blank" rel="noopener noreferrer">Open / Download ↗</a>', url)

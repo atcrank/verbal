@@ -895,3 +895,95 @@ def manage_hosting_backend(sender, instance, **kwargs):
         if old_backend != 'ollama' or old_ollama != new_ollama:
             logger.info(f"Loading Ollama model: {new_ollama.hf_model_id}")
             ollama_client.set_ollama_model_state(new_ollama.hf_model_id, active=True)
+
+
+class WorkspaceArtifact(models.Model):
+    """
+    Federated index of files produced in `workspaces/conversations/<uuid>/` across
+    single-install or multi-node clusters (WS54 Phase 3).
+
+    Text/code/data artifacts are mirrored directly into PostgreSQL (`text_content`) so
+    they stay readable even when the originating home node is powered off. Binary files
+    (images, 3D meshes, PDFs) live on the executing node and are best-effort mirrored
+    to the Principal or proxied on demand.
+    """
+
+    class ArtifactKind(models.TextChoices):
+        TEXT = 'TEXT', 'Text / Markdown'
+        IMAGE = 'IMAGE', 'Image'
+        MESH_3D = 'MESH_3D', '3D Mesh'
+        DOCUMENT = 'DOCUMENT', 'Document'
+        CODE = 'CODE', 'Code'
+        DATA = 'DATA', 'Structured Data'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    conversation = models.ForeignKey(
+        Conversation,
+        on_delete=models.CASCADE,
+        related_name='artifacts',
+        db_index=True,
+    )
+    task_record = models.ForeignKey(
+        'verbal_tasks.TaskRecord',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='artifacts',
+    )
+    prompt_log = models.ForeignKey(
+        PromptResponseLog,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='artifacts',
+    )
+    origin_node = models.ForeignKey(
+        'verbal_tasks.ComputeNode',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='originated_artifacts',
+    )
+    relative_path = models.CharField(
+        max_length=512,
+        help_text="Path relative to workspaces/conversations/<conversation_id>/.",
+    )
+    artifact_kind = models.CharField(
+        max_length=16,
+        choices=ArtifactKind.choices,
+        default=ArtifactKind.DATA,
+        db_index=True,
+    )
+    media_type = models.CharField(max_length=128, default="application/octet-stream")
+    size_bytes = models.BigIntegerField(default=0)
+    sha256 = models.CharField(max_length=64, blank=True, default="")
+    text_content = models.TextField(
+        blank=True,
+        default="",
+        help_text="PostgreSQL mirror for text/code/data artifacts (always available offline).",
+    )
+    mirrored_on_principal = models.BooleanField(default=False, db_index=True)
+    pack_slug = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Optional Domain Pack identifier that produced this artifact.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Workspace Artifact"
+        verbose_name_plural = "Workspace Artifacts"
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['conversation', 'relative_path'],
+                name='unique_artifact_per_conversation_path',
+            )
+        ]
+
+    def __str__(self) -> str:
+        node = self.origin_node_id or "local"
+        return f"{self.relative_path} [{self.artifact_kind} @ {node}]"
+
