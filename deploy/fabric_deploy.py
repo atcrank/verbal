@@ -2259,34 +2259,52 @@ def build_llamacpp(c, source_bundle=None, threads=None):
 
 
 @task
-def build_and_migrate(c, find_links=None, index_url=None, trusted_host=None, pytorch_index_url=None):
+def build_and_migrate(
+    c,
+    find_links=None,
+    index_url=None,
+    trusted_host=None,
+    pytorch_index_url=None,
+    skip_migrate=False,
+):
     """
     Installs Python dependencies, verifies deployment health, executes
     Django migrations, and collects static assets into STATIC_DIR.
     Supports Artifactory wheel links (--find-links), PyTorch extra indices, and custom mirrors.
+    Pass --skip-migrate on WS54 peer nodes so DDL migrations and backups run only on the Principal.
     """
     ensure_sudo(c)
     print("⚡ Running Python dependency updates and Django maintenance...")
 
-    # Ensure vendored spaCy model wheel (en_core_web_sm) is available and valid for pip
+    # Ensure vendored spaCy model wheel (en_core_web_sm) is available, valid zip, and SHA-256 verified
     spacy_wheel_name = "en_core_web_sm-3.8.0-py3-none-any.whl"
+    spacy_wheel_sha256 = (
+        os.environ.get("SPACY_WHEEL_SHA256")
+        or "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
+    ).strip().lower()
     spacy_wheel_app = f"{APP_DIR}/resources/wheels/{spacy_wheel_name}"
     spacy_wheel_repo = f"{REPO_DIR}/resources/wheels/{spacy_wheel_name}"
     env_file = f"{APP_DIR}/.env"
 
-    # 1. Check if the wheel in app directory exists and is an uncorrupted zip archive
+    def _wheel_check_cmd(path: str) -> str:
+        zip_check = f"python3 -m zipfile -t {path}"
+        if not spacy_wheel_sha256:
+            return zip_check
+        return f"{zip_check} && echo '{spacy_wheel_sha256}  {path}' | sha256sum -c -"
+
+    # 1. Check if the wheel in app directory exists and passes zip + SHA-256 verification
     has_valid_wheel = False
     if run_as_deploy_user(c, f"test -f {spacy_wheel_app}", warn=True).ok:
-        if run_as_deploy_user(c, f"python3 -m zipfile -t {spacy_wheel_app}", warn=True, hide=True).ok:
+        if run_as_deploy_user(c, _wheel_check_cmd(spacy_wheel_app), warn=True, hide=True).ok:
             has_valid_wheel = True
         else:
-            print(f"⚠️ Existing wheel at {spacy_wheel_app} is corrupt or not a valid zip archive (e.g. HTML error page). Purging...")
+            print(f"⚠️ Existing wheel at {spacy_wheel_app} failed zip/SHA-256 verification. Purging...")
             c.sudo(f"rm -f {spacy_wheel_app}")
 
     # 2. Check if a valid wheel is present in repo directory
     if not has_valid_wheel:
         if run_as_deploy_user(c, f"test -f {spacy_wheel_repo}", warn=True).ok:
-            if run_as_deploy_user(c, f"python3 -m zipfile -t {spacy_wheel_repo}", warn=True, hide=True).ok:
+            if run_as_deploy_user(c, _wheel_check_cmd(spacy_wheel_repo), warn=True, hide=True).ok:
                 print(f"📦 Copying verified spaCy wheel from {spacy_wheel_repo} to {spacy_wheel_app}...")
                 run_as_deploy_user(c, f"mkdir -p {APP_DIR}/resources/wheels && cp {spacy_wheel_repo} {spacy_wheel_app}")
                 has_valid_wheel = True
@@ -2302,8 +2320,8 @@ def build_and_migrate(c, find_links=None, index_url=None, trusted_host=None, pyt
                 c.sudo(f"mkdir -p {APP_DIR}/resources/wheels")
                 c.sudo(f"install -m 0644 -o {DEPLOY_USER} -g {WEB_GROUP} {remote_tmp} {spacy_wheel_app}")
                 c.run(f"rm -f {remote_tmp}", warn=True)
-                if run_as_deploy_user(c, f"python3 -m zipfile -t {spacy_wheel_app}", warn=True, hide=True).ok:
-                    print(f"✅ Successfully uploaded and verified {spacy_wheel_name} on server.")
+                if run_as_deploy_user(c, _wheel_check_cmd(spacy_wheel_app), warn=True, hide=True).ok:
+                    print(f"✅ Successfully uploaded and verified (zip + SHA-256) {spacy_wheel_name} on server.")
                     has_valid_wheel = True
             except Exception as e:
                 print(f"⚠️ Could not upload local wheel directly: {e}")
@@ -2323,8 +2341,8 @@ def build_and_migrate(c, find_links=None, index_url=None, trusted_host=None, pyt
             f'(curl -fSL "$URL" -o {spacy_wheel_app} || wget -q "$URL" -O {spacy_wheel_app})'
         )
         dl_res = run_as_deploy_user(c, spacy_download_cmd, warn=True)
-        if dl_res.ok and run_as_deploy_user(c, f"python3 -m zipfile -t {spacy_wheel_app}", warn=True, hide=True).ok:
-            print(f"✅ Successfully downloaded and verified {spacy_wheel_name} at {spacy_wheel_app}")
+        if dl_res.ok and run_as_deploy_user(c, _wheel_check_cmd(spacy_wheel_app), warn=True, hide=True).ok:
+            print(f"✅ Successfully downloaded and verified (zip + SHA-256) {spacy_wheel_name} at {spacy_wheel_app}")
             has_valid_wheel = True
         else:
             c.sudo(f"rm -f {spacy_wheel_app}")
@@ -2379,15 +2397,18 @@ def build_and_migrate(c, find_links=None, index_url=None, trusted_host=None, pyt
     if check_res.failed:
         print("⚠️ [WARNING] Django check --deploy identified potential deployment warnings.")
 
-    # Pre-migration database snapshot (safe now that virtual environment is populated with Django)
-    backup_database(c)
+    if skip_migrate:
+        print("⏭️  Skipping DB backup, migrations, and superuser prompt (--skip-migrate; WS54 peer node).")
+    else:
+        # Pre-migration database snapshot (safe now that virtual environment is populated with Django)
+        backup_database(c)
 
-    # Run migrations as deployer
-    print("🗄️ Applying Django database migrations...")
-    run_django_as_deploy_user(c, "migrate --noinput")
+        # Run migrations as deployer
+        print("🗄️ Applying Django database migrations...")
+        run_django_as_deploy_user(c, "migrate --noinput")
 
-    # Verify or guide superuser setup
-    check_or_create_superuser(c, remote_env=remote_env)
+        # Verify or guide superuser setup
+        check_or_create_superuser(c, remote_env=remote_env)
 
     # Collect static assets directly into STATIC_DIR
     print(f"🎨 Collecting static assets into {STATIC_DIR}...")

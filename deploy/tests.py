@@ -2361,6 +2361,31 @@ class WS54ClusterDeployTests(SimpleTestCase):
         self.assertNotIn("db-ws54", peer_unit)
         self.assertNotIn(" up -d --no-build --pull never db ", peer_unit)
 
+    def test_build_and_migrate_checks_spacy_wheel_sha256_and_skips_migrate(self):
+        from deploy.fabric_deploy import build_and_migrate
+
+        c = create_mock_context()
+        seen_cmds = []
+
+        def fake_run_as_deploy(_c, cmd, **_kwargs):
+            seen_cmds.append(cmd)
+            res = MagicMock()
+            res.ok = True
+            res.failed = False
+            res.stdout = ""
+            return res
+
+        with patch("deploy.fabric_deploy.run_as_deploy_user", side_effect=fake_run_as_deploy), \
+             patch("deploy.fabric_deploy.get_remote_env", return_value={}), \
+             patch("deploy.fabric_deploy.backup_database") as mock_backup, \
+             patch("deploy.fabric_deploy.check_or_create_superuser") as mock_su:
+            build_and_migrate(c, skip_migrate=True)
+
+        self.assertTrue(any("sha256sum -c -" in cmd and "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85" in cmd for cmd in seen_cmds))
+        mock_backup.assert_not_called()
+        mock_su.assert_not_called()
+        self.assertFalse(any("migrate --noinput" in cmd for cmd in seen_cmds))
+
 
 
 
