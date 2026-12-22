@@ -2892,6 +2892,10 @@ def provision_cluster_db_tls(
     WS54 Phase 5: Provisions private CA + SAN server TLS certs, strict hostssl pg_hba.conf,
     and a least-privilege DML-only `reason_worker` PostgreSQL role on the Principal host.
     """
+    import sys
+    repo_root_str = str(_get_repo_root())
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
     from deploy.cluster_deploy import (
         build_pg_hba_cluster_snippet,
         build_self_signed_tls_commands,
@@ -2947,6 +2951,10 @@ def render_peer_node_profile(
     WS54 Phase 5: Writes `.env.node.<node_id>` and a peer-only `reason-docker.service`
     (no duplicate local Postgres container) on a remote compute node.
     """
+    import sys
+    repo_root_str = str(_get_repo_root())
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
     from deploy.cluster_deploy import build_peer_docker_unit, build_peer_env_content
 
     env_content = build_peer_env_content(
